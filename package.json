@@ -1,0 +1,16 @@
+{
+  "name": "meshstream-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "vite": "8.4.2"
+  },
+  "description": "A canvas-only WebGPU virtual geometry viewer with GPU-driven cluster LOD and demand streaming"
+}

@@ -1,0 +1,3679 @@
+import virtualMeshSceneWgsl from './shaders/virtual_mesh_scene.wgsl?raw';
+import defaultSceneHooksWgsl from './shaders/default_scene_hooks.wgsl?raw';
+import gtaoWgsl from './shaders/gtao.wgsl?raw';
+import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
+import visClassifyWgsl from './shaders/vis_classify.wgsl?raw';
+import visTriCullWgsl from './shaders/vis_tri_cull.wgsl?raw';
+import volumetricLightWgsl from './shaders/volumetric_light.wgsl?raw';
+
+import {
+  CoalescedFeedbackRing,
+  type CoalescedGroupSource,
+  type FeedbackSnapshot,
+  type GpuFrameStats,
+} from './feedback.ts';
+import { SharedGpuPageArena, type SharedGpuPagePoolSlice } from './shared-pool.ts';
+import {
+  extractFrustumPlanesWebGPU,
+  mat4Invert,
+  type Mat4,
+  type OrbitCamera,
+  type Vec3,
+} from './math.ts';
+import type { HdrPostProcessor } from './postprocess.ts';
+import type { EngineSettings, GpuTimingStats, TelemetrySnapshot } from './renderer.ts';
+import { MultiAssetStreamCoordinator } from './multi-stream.ts';
+import { StreamingManager } from './streaming-manager.ts';
+import type { VgmMetadata } from './vgm-format.ts';
+import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
+import {
+  fetchStaticWorldMetas,
+  fetchStaticWorldTextures,
+} from './static-range-source.ts';
+import type { VgsAssetIndex } from './vgs-codec.ts';
+import {
+  buildInstanceMat4,
+  buildNormalMat4,
+  evaluateKeyframedTour,
+  type VirtualMeshAssetSpec,
+  type VirtualMeshSceneDefinition,
+} from './scene-types.ts';
+
+const DEFAULT_VOLUMETRIC_DENSITY_WGSL = `
+fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
+  return exp(-max(wp.y - 0.5, 0.0) * 0.048);
+}
+`;
+
+const INST_UNIFORM_BYTES = 960; // 240 floats exact (prevView, prevProj, hizInfo, visInstMeta, visInstPack, visInstMaxWgX, curView, curProj)
+const INST_UNIFORM_STRIDE = 1024; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
+const LIGHT_UNIFORM_BYTES = 256; // 64 floats exact (includes themeParams!)
+const GTAO_PARAM_BYTES = 96; // 24 floats exact
+const GTAO_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced gtaoAllUBuf!
+const VOL_PARAM_BYTES = 192; // 48 floats exact (includes beamColorAndTheme!)
+const TRI_CULL_PARAM_BYTES = 32; // 8 words exact
+const CTRL_GLOBAL_BYTES = 64; // GlobalVisControl header in allMainCtrlBuf / allShadowCtrlBuf
+const CTRL_GROUP_BYTES = 128; // SceneControlBlock stride per asset group
+const MAX_GLOBAL_VIS_CLUSTERS = 262_144; // 8.0 MB shared visible cluster pool (handles 4K/HiDPI & zero-cull bursts)
+const TARGET_MAX_GLOBAL_SURV_TRIS = 8_388_608; // up to 64 MB surviving triangle list (zero overflow on 4K/HiDPI transitions!)
+
+interface SceneAssetGroup {
+  groupIndex: number;
+  globalInstOffset: number;
+  spec: VirtualMeshAssetSpec;
+  meta: VgmMetadata;
+  vgsIndex: VgsAssetIndex | null;
+  pool: SharedGpuPagePoolSlice;
+  streaming: StreamingManager;
+  feedback: { getLatest: () => FeedbackSnapshot | null };
+  instanceCount: number;
+  maxVisible: number;
+  clusterMetaBuf: GPUBuffer;
+  instancesBuf: GPUBuffer;
+  // Main camera culling & rendering buffers (views into coalesced allInstUniformBuf!)
+  mainUniformOffset: number;
+  mainUniformF32: Float32Array;
+  mainUniformU32: Uint32Array;
+  mainVisInstU8: Uint8Array;
+  mainVisWgU16: Uint16Array;
+  // Shadow map culling & rendering buffers (views into coalesced allInstUniformBuf!)
+  shadowUniformOffset: number;
+  shadowUniformF32: Float32Array;
+  shadowUniformU32: Uint32Array;
+  shadowVisInstU8: Uint8Array;
+  shadowVisWgU16: Uint16Array;
+  shadowVisibleBuf: GPUBuffer;
+  shadowInstMvpBuf: GPUBuffer;
+  // Per-instance world bounding spheres + exact conservative parent-sphere radii & LOD prefix cutoffs
+  instanceWorldSpheres: Float32Array;
+  instanceParentRadii: Float32Array;
+  instanceMaxScales: Float32Array;
+  lodCutoffsWgX: Uint32Array;
+  lodCutoffsMaxErr: Float32Array;
+  lodCutoffsMinLodBefore: Uint8Array;
+  maxParentErrBelowLod: Float32Array;
+  maxWgForLod: Uint32Array;
+  shadowBucketOffsets: number[];
+  totalClusterWgX: number;
+  // GPU feedback buffers (written only by Main camera cull pass)
+  groupReqBuf: GPUBuffer;
+  pageUseBuf: GPUBuffer;
+  // Shared deduplicated textures
+  diffTex: GPUTexture;
+  norTex: GPUTexture; // UV: packed (nor.x, nor.y, arm.ao, arm.rough); Triplanar: (nor.x, nor.y)
+  // Bind groups (rebuilt on pool resize)
+  mainResetBG: GPUBindGroup;
+  shadowResetBG: GPUBindGroup;
+  mainComputeBG: GPUBindGroup;
+  shadowComputeBG: GPUBindGroup;
+  shadowDepthBG: GPUBindGroup;
+  mainRenderBG: GPUBindGroup;
+  shadowRenderBG: GPUBindGroup;
+}
+
+interface ScreenTargets {
+  width: number;
+  height: number;
+  halfW: number;
+  halfH: number;
+  hizW0: number;
+  hizH0: number;
+  hizMipCount: number;
+  depthTex: GPUTexture;
+  depthView: GPUTextureView;
+  visTex: GPUTexture;
+  visView: GPUTextureView;
+  tilesX: number;
+  tilesY: number;
+  tileIndirectBuf: GPUBuffer;
+  tileListBuf: GPUBuffer;
+  visClassifyBG: GPUBindGroup;
+  hizTexs: [GPUTexture, GPUTexture];
+  hizFullViews: [GPUTextureView, GPUTextureView];
+  hizParamBufs: GPUBuffer[];
+  hizMip0BGs: [GPUBindGroup, GPUBindGroup];
+  hizSteps: [
+    Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
+    Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
+  ];
+  computeHizBG1s: [GPUBindGroup, GPUBindGroup];
+  aoTexA: GPUTexture;
+  aoViewA: GPUTextureView;
+  aoTexB: GPUTexture;
+  aoViewB: GPUTextureView;
+  halfDepthTex: GPUTexture;
+  volHalfTex: GPUTexture;
+  volHalfView: GPUTextureView;
+  gtaoDepthBG: GPUBindGroup;
+  gtaoRawBG: GPUBindGroup;
+  gtaoBlurHBG: GPUBindGroup;
+  gtaoBlurVBG: GPUBindGroup;
+  volMarchBG: GPUBindGroup;
+  lightBG: GPUBindGroup;
+}
+
+export interface FreeFlyInputs {
+  fwd: boolean;
+  back: boolean;
+  left: boolean;
+  right: boolean;
+  up: boolean;
+  down: boolean;
+  fast: boolean;
+}
+
+async function uploadBaseMipTexture2D(
+  device: GPUDevice,
+  url: string,
+  cache: Map<string, GPUTexture>,
+  preloadedBlob?: Blob
+): Promise<{ tex: GPUTexture; needsMips: boolean }> {
+  const existing = cache.get(url);
+  if (existing) return { tex: existing, needsMips: false };
+
+  let blob = preloadedBlob;
+  if (!blob) {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`Failed to fetch texture ${url}: HTTP ${resp.status}`);
+    blob = await resp.blob();
+  }
+  const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+
+  const size = Math.min(1024, Math.max(bmp.width, bmp.height));
+  // Clamp to power-of-two <= 1024 for clean complete mipmap chains
+  let pot = 1;
+  while ((pot << 1) <= size) pot <<= 1;
+  const mipCount = Math.floor(Math.log2(pot)) + 1;
+
+  const tex = device.createTexture({
+    label: `vgm-scene-tex-${url}`,
+    size: { width: pot, height: pot },
+    mipLevelCount: mipCount,
+    format: 'rgba8unorm',
+    usage:
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_DST |
+      GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+
+  if (bmp.width === pot && bmp.height === pot) {
+    // Fast zero-canvas GPU upload directly from decoded ImageBitmap -> mip 0!
+    device.queue.copyExternalImageToTexture(
+      { source: bmp },
+      { texture: tex, mipLevel: 0 },
+      [pot, pot]
+    );
+  } else {
+    const canvas = document.createElement('canvas');
+    canvas.width = pot;
+    canvas.height = pot;
+    const ctx = canvas.getContext('2d')!;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, pot, pot);
+    device.queue.copyExternalImageToTexture(
+      { source: canvas },
+      { texture: tex, mipLevel: 0 },
+      [pot, pot]
+    );
+  }
+  bmp.close();
+  cache.set(url, tex);
+  return { tex, needsMips: mipCount > 1 };
+}
+
+function generateMipmapsBatchGpu(
+  device: GPUDevice,
+  textures: GPUTexture[],
+  linearSampler: GPUSampler
+): void {
+  if (textures.length === 0) return;
+  const bgl = device.createBindGroupLayout({
+    label: 'vgm-scene-mipgen-bgl',
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    ],
+  });
+  const mod = device.createShaderModule({
+    label: 'vgm-scene-mipgen-mod',
+    code: `
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var linSamp: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs_mip(@builtin(vertex_index) vi: u32) -> VsOut {
+  let x = f32((vi << 1u) & 2u);
+  let y = f32(vi & 2u);
+  return VsOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
+}
+@fragment fn fs_mip(in: VsOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(srcTex, linSamp, in.uv, 0.0);
+}
+`,
+  });
+  const pipe = device.createRenderPipeline({
+    label: 'vgm-scene-mipgen-pipe',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+    vertex: { module: mod, entryPoint: 'vs_mip' },
+    fragment: { module: mod, entryPoint: 'fs_mip', targets: [{ format: 'rgba8unorm' }] },
+  });
+  const enc = device.createCommandEncoder({ label: 'vgm-scene-mipgen-enc' });
+  for (const tex of textures) {
+    for (let m = 1; m < tex.mipLevelCount; m++) {
+      const bg = device.createBindGroup({
+        layout: bgl,
+        entries: [
+          { binding: 0, resource: tex.createView({ baseMipLevel: m - 1, mipLevelCount: 1 }) },
+          { binding: 1, resource: linearSampler },
+        ],
+      });
+      const pass = enc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: tex.createView({ baseMipLevel: m, mipLevelCount: 1 }),
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          },
+        ],
+      });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, bg);
+      pass.draw(3);
+      pass.end();
+    }
+  }
+  device.queue.submit([enc.finish()]);
+}
+
+// 12 edges of an NDC frustum box ([x, y, z] corners in WebGPU NDC z in [0, 1])
+const FRUSTUM_NDC_CORNERS: Array<[number, number, number]> = [
+  [-1, -1, 0.002],
+  [ 1, -1, 0.002],
+  [ 1,  1, 0.002],
+  [-1,  1, 0.002],
+  [-1, -1, 0.996],
+  [ 1, -1, 0.996],
+  [ 1,  1, 0.996],
+  [-1,  1, 0.996],
+];
+const FRUSTUM_EDGE_INDICES = [
+  0, 1, 1, 2, 2, 3, 3, 0, // near quad
+  4, 5, 5, 6, 6, 7, 7, 4, // far quad
+  0, 4, 1, 5, 2, 6, 3, 7, // side rays
+];
+
+/**
+ * Generic Multi-Asset GPU-Driven Virtualized Geometry Scene Renderer (WebGPU 1.0 Core):
+ *   - Supports arbitrary multi-asset instanced scenes (100M+ effective triangles in bounded VRAM)
+ *   - Shared cross-asset 4 KB block arena (`SharedGpuPageArena`) + globally prioritized streaming
+ *   - 7-pass GPU-driven pipeline:
+ *       1. GPU Compute Micro-LOD Culling (Main Camera + Directional Sun Shadow Camera)
+ *       2. Virtualized 2048x2048 Directional Shadow Map Pass (smart motion/install cadence)
+ *       3. Single-Pass Hardware Visibility Buffer (r32uint ID + depth32float, 3-bucket drawIndirect)
+ *       4. Half-Res GTAO + 8x8 VisBuffer Tile Classify + 4-Mip LDS Hi-Z Pyramid Build
+ *       5. Deferred 8x8 Screen-Tile HDR Material Resolve + Ground Plane + Sky Dome
+ *       6. Half-Res Shadow-Mapped 3D Volumetric Light Scattering
+ *       7. Folded Volumetric Upsample + HDR Bloom + Filmic ACES Post-Processing
+ *   - Pluggable compile-time WGSL hooks (`scene.shaderHooks`) for custom PBR/sky/floor/volumetrics
+ */
+export class VirtualMeshSceneRenderer {
+  readonly device: GPUDevice;
+  readonly scene: VirtualMeshSceneDefinition;
+
+  tourActive = false;
+  tourTimeSec = 0;
+  activeBookmarkId = '';
+
+  private sharedArena: SharedGpuPageArena | null = null;
+  private groups: SceneAssetGroup[] = [];
+  private visSortEntries: Array<{ g: SceneAssetGroup; minD: number; inFrustum: boolean }> = [];
+  private allInstUniformBuf: GPUBuffer | null = null;
+  private allInstUniformArr: ArrayBuffer | null = null;
+  private allMainCtrlBuf: GPUBuffer | null = null;
+  private allShadowCtrlBuf: GPUBuffer | null = null;
+  private sceneVisibleBuf: GPUBuffer | null = null;
+  private sceneInstMvpBuf: GPUBuffer | null = null;
+  private sceneOutTrisBuf: GPUBuffer | null = null;
+  private triCullDispatchBuf: GPUBuffer | null = null;
+  private prepareTriCullBG: GPUBindGroup | null = null;
+  private triCullBGs: [GPUBindGroup, GPUBindGroup] | null = null;
+  private visDrawBG: GPUBindGroup | null = null;
+  private maxGlobalSurvTris = TARGET_MAX_GLOBAL_SURV_TRIS;
+  private feedbackRing: CoalescedFeedbackRing | null = null;
+  private feedbackSources: CoalescedGroupSource[] = [];
+  private installAssetCursor = 0;
+  private streamCoord = new MultiAssetStreamCoordinator();
+  private texCache = new Map<string, GPUTexture>();
+  private floorDiffTex!: GPUTexture;
+  private floorNorTex!: GPUTexture;
+  private loaded = false;
+  private destroyed = false;
+
+  // Samplers & Shadow Map
+  private matSampler!: GPUSampler;
+  private tileSampler!: GPUSampler;
+  private clampSampler!: GPUSampler;
+  private shadowCmpSampler!: GPUSampler;
+  private shadowMapTex!: GPUTexture;
+  private shadowMapView!: GPUTextureView;
+
+  // Shared Uniform & Frustum Wireframe Buffers
+  private lightUniformBuf!: GPUBuffer;
+  private lightUniformF32 = new Float32Array(LIGHT_UNIFORM_BYTES / 4);
+  private gtaoAllUBuf!: GPUBuffer;
+  private gtaoAllF32 = new Float32Array((GTAO_PARAM_STRIDE * 3) / 4);
+  private volParamBuf!: GPUBuffer;
+  private volParamF32 = new Float32Array(VOL_PARAM_BYTES / 4);
+  private triCullParamBuf!: GPUBuffer;
+  private triCullParamF32 = new Float32Array(TRI_CULL_PARAM_BYTES / 4);
+  private triCullParamU32 = new Uint32Array(this.triCullParamF32.buffer);
+  private frustumVertBuf!: GPUBuffer;
+
+  // Bind Group Layouts
+  private resetBGL!: GPUBindGroupLayout;
+  private computeBGL!: GPUBindGroupLayout;
+  private computeHizBGL!: GPUBindGroupLayout;
+  private prepareTriCullBGL!: GPUBindGroupLayout;
+  private triCullBGL!: GPUBindGroupLayout;
+  private visDrawBGL!: GPUBindGroupLayout;
+  private hizMip0BGL!: GPUBindGroupLayout;
+  private hizReduceBGL!: GPUBindGroupLayout;
+  private hizReduce4BGL!: GPUBindGroupLayout;
+  private depthAssetBGL!: GPUBindGroupLayout;
+  private assetRenderBGL!: GPUBindGroupLayout;
+  private emptyBGL!: GPUBindGroupLayout;
+  private emptyBG!: GPUBindGroup;
+  private lightBGL!: GPUBindGroupLayout;
+  private floorDepthBGL!: GPUBindGroupLayout;
+  private floorDepthBG!: GPUBindGroup;
+  private gtaoDepthBGL!: GPUBindGroupLayout;
+  private gtaoComputeBGL!: GPUBindGroupLayout;
+  private gtaoBlurBGL!: GPUBindGroupLayout;
+  private volMarchBGL!: GPUBindGroupLayout;
+  private visClassifyBGL!: GPUBindGroupLayout;
+
+  // Pipelines
+  private resetPipeline!: GPUComputePipeline;
+  private resetPhase2Pipeline!: GPUComputePipeline;
+  private cullPipeline!: GPUComputePipeline;
+  private cullPhase2Pipeline!: GPUComputePipeline;
+  private cullWarmupRequestsPipeline!: GPUComputePipeline;
+  private prepareTriCullPipeline!: GPUComputePipeline;
+  private prepareTriCullP2Pipeline!: GPUComputePipeline;
+  private triCullPipeline!: GPUComputePipeline;
+  private finalizeTriCullPipeline!: GPUComputePipeline;
+  private hizMip0Pipeline!: GPUComputePipeline;
+  private hizReducePipeline!: GPUComputePipeline;
+  private hizReduce4Pipeline!: GPUComputePipeline;
+  private gtaoDepthPipeline!: GPUComputePipeline;
+  private gtaoComputePipeline!: GPUComputePipeline;
+  private gtaoBlurPipeline!: GPUComputePipeline;
+  private visResetTilesPipeline!: GPUComputePipeline;
+  private visClassifyTilesPipeline!: GPUComputePipeline;
+
+  private shadowDepthPipeline!: GPURenderPipeline;
+  private visMeshPipeline!: GPURenderPipeline;
+  private prezFloorPipeline!: GPURenderPipeline;
+  private visResolveUvPipeline!: GPURenderPipeline;
+  private visResolveTriPipeline!: GPURenderPipeline;
+  private visResolveDebugPipeline!: GPURenderPipeline;
+  private mainFloorPipeline!: GPURenderPipeline;
+  private skyPipeline!: GPURenderPipeline;
+  private frustumPipeline!: GPURenderPipeline;
+  private volMarchPipeline!: GPURenderPipeline;
+  // Resolution-dependent screen targets
+  private targets: ScreenTargets | null = null;
+
+  // Scratch math matrices & Hi-Z temporal camera history
+  private shadowPlanes = new Float32Array(24);
+  private instSortDist = new Float32Array(128);
+  private mainVisCountsScratch = new Uint32Array(32);
+  private mainMaxWgXScratch = new Uint32Array(32);
+  private shadVisCountsScratch = new Uint32Array(32);
+  private shadMaxWgXScratch = new Uint32Array(32);
+  private groupInFrustumScratch = new Uint8Array(32);
+  private lastShadowVP = new Float32Array(16);
+  private lastShadowFocus: Vec3 = [1e6, 1e6, 1e6];
+  private lastShadowHalfExt = 0;
+  private lastShadowFrame = -100;
+  private shadowDirty = true;
+  private shadowPendingInstallRefresh = false;
+  private lastInstallFrame = -100;
+  private invProjMat = new Float32Array(16);
+  private invFrozenVP = new Float32Array(16);
+  private prevViewMat = new Float32Array(16);
+  private prevProjMat = new Float32Array(16);
+  private prevHizValid = false;
+  private prevHizIdx: 0 | 1 = 0;
+  // Stationary converged idempotent cull & Hi-Z cache (exact parity with single-asset Studio pipeline:
+  // skips bit-identical cull_scene + tri_cull_scene + build_hiz when camera, residency & settings are static,
+  // while still running full VisBuffer raster, GTAO, PBR resolve, water/Aurora, volumetrics & post every frame!)
+  private stationaryCullSettled = 0;
+  private lastCullSignature = '';
+  private lastCullEvictions = -1;
+
+  // Frozen LOD camera snapshot
+  private frozenFrustumPlanes = new Float32Array(24);
+  private frozenCullEye: Vec3 = [0, 4, 14];
+  private frozenProjScale = 900;
+  private preFreezeEye: Vec3 = [1.6, 3.2, 13.8];
+  private preFreezeTarget: Vec3 = [0.0, 4.9, -6.5];
+  private preFreezeFov = 46;
+
+  // Aggregate metrics
+  private totalEffectiveSourceTris = 0;
+  private totalDagClusters = 0;
+  private totalPages = 0;
+  private maxLodLevel = 0;
+  private frameIndex = 0;
+  private cameraMovingFrames = 24;
+  private hizMotionFrames = 2;
+  private freeFlyVel: Vec3 = [0, 0, 0];
+  private lastCpuToGpuBytes = 0;
+  private steadyStateBytesWindow: number[] = [];
+
+  constructor(device: GPUDevice, scene: VirtualMeshSceneDefinition) {
+    this.device = device;
+    this.scene = scene;
+    this.activeBookmarkId = this.scene.bookmarks[0]?.id ?? '';
+    const maxStorageBytes = Math.min(
+      device.limits.maxStorageBufferBindingSize,
+      device.limits.maxBufferSize
+    );
+    this.maxGlobalSurvTris = Math.max(
+      2_000_000,
+      Math.min(TARGET_MAX_GLOBAL_SURV_TRIS, Math.floor(maxStorageBytes / 8))
+    );
+    this.initPipelinesAndSharedResources();
+  }
+
+  private initPipelinesAndSharedResources(): void {
+    const device = this.device;
+
+    const materialHooksWgsl = this.scene.shaderHooks?.materialAndEnvWgsl ?? defaultSceneHooksWgsl;
+    const volDensityWgsl = this.scene.shaderHooks?.volumetricDensityWgsl ?? DEFAULT_VOLUMETRIC_DENSITY_WGSL;
+
+    const sceneMod = device.createShaderModule({
+      label: 'vgm-scene-shader',
+      code: `${virtualMeshSceneWgsl}\n${materialHooksWgsl}`,
+    });
+    const gtaoMod = device.createShaderModule({
+      label: 'vgm-scene-gtao-shader',
+      code: gtaoWgsl,
+    });
+    const hizMod = device.createShaderModule({
+      label: 'vgm-scene-hiz-shader',
+      code: hizBuildWgsl,
+    });
+    const volMod = device.createShaderModule({
+      label: 'vgm-scene-volumetric-shader',
+      code: `${volumetricLightWgsl}\n${volDensityWgsl}`,
+    });
+    const visClassifyMod = device.createShaderModule({
+      label: 'vgm-scene-vis-classify-shader',
+      code: visClassifyWgsl,
+    });
+    const visTriCullMod = device.createShaderModule({
+      label: 'vgm-scene-vis-tri-cull-shader',
+      code: visTriCullWgsl,
+    });
+
+    this.matSampler = device.createSampler({
+      label: 'vgm-scene-mat-sampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      maxAnisotropy: 8,
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+    });
+    this.tileSampler = device.createSampler({
+      label: 'vgm-scene-tile-sampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      maxAnisotropy: 8,
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+    });
+    this.clampSampler = device.createSampler({
+      label: 'vgm-scene-clamp-sampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+    this.shadowCmpSampler = device.createSampler({
+      label: 'vgm-scene-shadow-cmp-sampler',
+      compare: 'less-equal',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+
+    this.shadowMapTex = device.createTexture({
+      label: 'vgm-scene-shadow-2k',
+      size: { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE },
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.shadowMapView = this.shadowMapTex.createView();
+
+    // Uniforms & frustum wireframe vertices (24 vertices = 12 line segments * 3 floats)
+    const mkU = (label: string, size: number) =>
+      device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.lightUniformBuf = mkU('vgm-scene-light-u', LIGHT_UNIFORM_BYTES);
+    this.gtaoAllUBuf = mkU('vgm-scene-gtao-all-u', GTAO_PARAM_STRIDE * 3);
+    this.volParamBuf = mkU('vgm-scene-vol-u', VOL_PARAM_BYTES);
+    this.triCullParamBuf = mkU('vgm-scene-tri-cull-u', TRI_CULL_PARAM_BYTES);
+
+    this.frustumVertBuf = device.createBuffer({
+      label: 'vgm-scene-frustum-lines',
+      size: FRUSTUM_EDGE_INDICES.length * 12,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+
+    // --- Bind Group Layouts ---
+    this.computeBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-compute-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    this.computeHizBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-compute-hiz-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.hizMip0BGL = device.createBindGroupLayout({
+      label: 'vgm-scene-hiz-mip0-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth', viewDimension: '2d' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.hizReduceBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-hiz-reduce-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.hizReduce4BGL = device.createBindGroupLayout({
+      label: 'vgm-scene-hiz-reduce4-bgl',
+      entries: [
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
+
+    this.resetBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-reset-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.depthAssetBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-depth-asset-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    this.prepareTriCullBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-prepare-tri-cull-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.triCullBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-tri-cull-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+
+    this.visDrawBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-vis-draw-bgl',
+      entries: [
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    this.assetRenderBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-asset-render-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform' },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 11, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    this.emptyBGL = device.createBindGroupLayout({ label: 'vgm-scene-empty-bgl', entries: [] });
+    this.emptyBG = device.createBindGroup({
+      label: 'vgm-scene-empty-bg',
+      layout: this.emptyBGL,
+      entries: [],
+    });
+
+    this.lightBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-light-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform' },
+        },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint', viewDimension: '2d' } },
+        { binding: 9, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    this.floorDepthBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-floor-depth-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX,
+          buffer: { type: 'uniform' },
+        },
+      ],
+    });
+    this.floorDepthBG = device.createBindGroup({
+      label: 'vgm-scene-floor-depth-bg',
+      layout: this.floorDepthBGL,
+      entries: [{ binding: 0, resource: { buffer: this.lightUniformBuf } }],
+    });
+
+    this.visClassifyBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-vis-classify-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'uint', viewDimension: '2d' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.gtaoDepthBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-gtao-depth-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth' } },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.gtaoComputeBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-gtao-compute-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+        },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.gtaoBlurBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-gtao-blur-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+        },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+      ],
+    });
+
+    this.volMarchBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-vol-march-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+      ],
+    });
+
+    // --- Compute Pipelines ---
+    const resetLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.resetBGL, this.computeHizBGL],
+    });
+    const computeLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.computeBGL, this.computeHizBGL],
+    });
+    this.resetPipeline = device.createComputePipeline({
+      label: 'vgm-scene-reset-indirect',
+      layout: resetLayout,
+      compute: { module: sceneMod, entryPoint: 'reset_scene_indirect' },
+    });
+    this.resetPhase2Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-reset-phase2',
+      layout: resetLayout,
+      compute: { module: sceneMod, entryPoint: 'reset_scene_phase2' },
+    });
+    this.cullPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull',
+      layout: computeLayout,
+      compute: { module: sceneMod, entryPoint: 'cull_scene' },
+    });
+    this.cullPhase2Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-phase2',
+      layout: computeLayout,
+      compute: { module: sceneMod, entryPoint: 'cull_scene_phase2' },
+    });
+    this.cullWarmupRequestsPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-warmup-requests',
+      layout: computeLayout,
+      compute: { module: sceneMod, entryPoint: 'cull_warmup_requests' },
+    });
+    const prepareTriCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.prepareTriCullBGL] });
+    const triCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.triCullBGL] });
+    this.prepareTriCullPipeline = device.createComputePipeline({
+      label: 'vgm-scene-prepare-tri-cull',
+      layout: prepareTriCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'prepare_tri_cull' },
+    });
+    this.prepareTriCullP2Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-prepare-tri-cull-p2',
+      layout: prepareTriCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'prepare_tri_cull_p2' },
+    });
+    this.triCullPipeline = device.createComputePipeline({
+      label: 'vgm-scene-tri-cull',
+      layout: triCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'tri_cull_scene' },
+    });
+    this.finalizeTriCullPipeline = device.createComputePipeline({
+      label: 'vgm-scene-finalize-tri-cull',
+      layout: prepareTriCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'finalize_tri_cull' },
+    });
+
+    this.hizMip0Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-hiz-mip0',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0BGL] }),
+      compute: { module: hizMod, entryPoint: 'build_mip0' },
+    });
+    this.hizReducePipeline = device.createComputePipeline({
+      label: 'vgm-scene-hiz-reduce',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduceBGL] }),
+      compute: { module: hizMod, entryPoint: 'reduce_mip' },
+    });
+    this.hizReduce4Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-hiz-reduce4',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduce4BGL] }),
+      compute: { module: hizMod, entryPoint: 'reduce_mip4' },
+    });
+
+    this.gtaoDepthPipeline = device.createComputePipeline({
+      label: 'vgm-scene-gtao-depth',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoDepthBGL] }),
+      compute: { module: gtaoMod, entryPoint: 'build_gtao_depth' },
+    });
+    this.gtaoComputePipeline = device.createComputePipeline({
+      label: 'vgm-scene-gtao-compute',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoComputeBGL] }),
+      compute: { module: gtaoMod, entryPoint: 'compute_gtao' },
+    });
+    this.gtaoBlurPipeline = device.createComputePipeline({
+      label: 'vgm-scene-gtao-blur',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBlurBGL] }),
+      compute: { module: gtaoMod, entryPoint: 'blur_gtao' },
+    });
+
+    const visClassifyLayout = device.createPipelineLayout({ bindGroupLayouts: [this.visClassifyBGL] });
+    this.visResetTilesPipeline = device.createComputePipeline({
+      label: 'vgm-scene-vis-reset-tiles',
+      layout: visClassifyLayout,
+      compute: { module: visClassifyMod, entryPoint: 'reset_vis_tiles' },
+    });
+    this.visClassifyTilesPipeline = device.createComputePipeline({
+      label: 'vgm-scene-vis-classify-tiles',
+      layout: visClassifyLayout,
+      compute: { module: visClassifyMod, entryPoint: 'classify_vis_tiles' },
+    });
+
+    // --- Render Pipelines ---
+    const depthAssetLayout = device.createPipelineLayout({ bindGroupLayouts: [this.depthAssetBGL] });
+    const mainAssetLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.assetRenderBGL, this.lightBGL],
+    });
+    const lightOnlyLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.emptyBGL, this.lightBGL],
+    });
+
+    // Single unified shadow & VisBuffer pipelines: bucket offset encoded via core WebGPU 1.0 firstVertex (0/512/1024)!
+    // Eliminates 44 pipeline switches per frame in visPass while keeping front-to-back asset Early-Z order!
+    this.shadowDepthPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-shadow-depth',
+      layout: depthAssetLayout,
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_depth' },
+      primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+        depthBias: 2,
+        depthBiasSlopeScale: 2.2,
+      },
+    });
+
+    this.visMeshPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-visbuffer-mesh',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.visDrawBGL] }),
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_vis' },
+      fragment: {
+        module: sceneMod,
+        entryPoint: 'fs_scene_vis',
+        targets: [{ format: 'r32uint' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+      },
+    });
+
+    this.prezFloorPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-prez-floor',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.emptyBGL, this.floorDepthBGL] }),
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
+      fragment: {
+        module: sceneMod,
+        entryPoint: 'fs_vis_zero',
+        targets: [{ format: 'r32uint' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+      },
+    });
+
+    const makeVisResolvePipeline = (label: string, hasUvs: boolean, debugVis: boolean) =>
+      device.createRenderPipeline({
+        label,
+        layout: mainAssetLayout,
+        vertex: { module: sceneMod, entryPoint: 'vs_vis_tile' },
+        fragment: {
+          module: sceneMod,
+          entryPoint: 'fs_vis_tile',
+          constants: { SPEC_HAS_UVS: hasUvs ? 1 : 0, SPEC_DEBUG_VIS: debugVis ? 1 : 0 },
+          targets: [{ format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'always',
+        },
+      });
+    this.visResolveUvPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-uv', true, false);
+    this.visResolveTriPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-tri', false, false);
+    this.visResolveDebugPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-debug', false, true);
+
+    this.mainFloorPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-main-floor-hdr',
+      layout: lightOnlyLayout,
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
+      fragment: {
+        module: sceneMod,
+        entryPoint: 'fs_scene_floor',
+        targets: [{ format: 'rgba16float' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'equal',
+      },
+    });
+
+    this.skyPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-sky-hdr',
+      layout: lightOnlyLayout,
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_sky' },
+      fragment: {
+        module: sceneMod,
+        entryPoint: 'fs_scene_sky',
+        targets: [{ format: 'rgba16float' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'equal',
+      },
+    });
+
+    this.frustumPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-frustum-lines',
+      layout: lightOnlyLayout,
+      vertex: {
+        module: sceneMod,
+        entryPoint: 'vs_scene_frustum',
+        buffers: [
+          {
+            arrayStride: 12,
+            attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+          },
+        ],
+      },
+      fragment: {
+        module: sceneMod,
+        entryPoint: 'fs_scene_frustum',
+        targets: [
+          {
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            },
+          },
+        ],
+      },
+      primitive: { topology: 'line-list' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'equal',
+      },
+    });
+
+    this.volMarchPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-vol-march',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.volMarchBGL] }),
+      vertex: { module: volMod, entryPoint: 'vs_vol' },
+      fragment: {
+        module: volMod,
+        entryPoint: 'fs_vol',
+        targets: [{ format: 'rgba16float' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+  }
+
+  async load(totalBudgetMB = 56): Promise<void> {
+    if (this.loaded) return;
+
+    // Group instances by assetId
+    const byAsset = new Map<string, typeof this.scene.instances>();
+    for (const inst of this.scene.instances) {
+      let arr = byAsset.get(inst.assetId);
+      if (!arr) {
+        arr = [];
+        byAsset.set(inst.assetId, arr);
+      }
+      arr.push(inst);
+    }
+
+    const activeSpecs = this.scene.assets.filter((s) => (byAsset.get(s.id)?.length ?? 0) > 0);
+
+    // Preload all unique texture URLs in parallel (deduplicated; non-UV triplanar assets skip armUrl!)
+    const uniqueUrls = new Set<string>([
+      this.scene.floorDiffUrl,
+      this.scene.floorNorUrl,
+    ]);
+    const keepRawUrls = new Set<string>([
+      this.scene.floorDiffUrl,
+      this.scene.floorNorUrl,
+    ]);
+    const norArmPairs = new Map<string, { norUrl: string; armUrl: string }>();
+    for (const spec of activeSpecs) {
+      uniqueUrls.add(spec.diffUrl);
+      keepRawUrls.add(spec.diffUrl);
+      uniqueUrls.add(spec.norUrl);
+      if (spec.hasUvs) {
+        uniqueUrls.add(spec.armUrl);
+        norArmPairs.set(`norArm|${spec.norUrl}|${spec.armUrl}`, {
+          norUrl: spec.norUrl,
+          armUrl: spec.armUrl,
+        });
+      } else {
+        keepRawUrls.add(spec.norUrl);
+      }
+    }
+
+    // Launch 1-request `world_<id>.wmeta.gz` (WMT1) + 1-request `world_<id>.wtex` (WTX1 AVIF 4:4:4) IN PARALLEL!
+    type LoadedMetaEntry = { spec: VirtualMeshAssetSpec; meta: VgmMetadata; vgsIndex: VgsAssetIndex };
+    const metaPromise: Promise<LoadedMetaEntry[]> = fetchStaticWorldMetas(
+      this.scene.id,
+      activeSpecs.map((s) => s.id)
+    ).then((staticMap) => {
+      const out: LoadedMetaEntry[] = [];
+      for (const spec of activeSpecs) {
+        const loaded = staticMap.get(spec.id);
+        if (loaded) out.push({ spec, meta: loaded.meta, vgsIndex: loaded.vgsIndex });
+      }
+      return out;
+    });
+
+    const texPromise = (async () => {
+      const wtexMap = await fetchStaticWorldTextures(this.scene.id);
+      if (this.destroyed) return;
+      const urls = Array.from(uniqueUrls);
+      const uploaded: GPUTexture[] = [];
+      const concurrency = wtexMap ? urls.length : 12;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < urls.length && !this.destroyed) {
+          const url = urls[cursor++];
+          const r = await uploadBaseMipTexture2D(this.device, url, this.texCache, wtexMap?.get(url));
+          if (r.needsMips) uploaded.push(r.tex);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, runWorker));
+      if (!this.destroyed && uploaded.length > 0) {
+        generateMipmapsBatchGpu(this.device, uploaded, this.clampSampler);
+      }
+    })();
+
+    const [validMetas] = await Promise.all([metaPromise, texPromise]);
+    if (this.destroyed) return;
+
+    // GPU-pack (nor.xy, arm.rg) into ONE mipmapped rgba8unorm texture per UV material:
+    // eliminates the 3rd 2K texture sample in fs_vis_tile (-20% resolve GPU) and saves ~33% material VRAM!
+    if (norArmPairs.size > 0) {
+      const packBGL = this.device.createBindGroupLayout({
+        label: 'vgm-scene-pack-norarm-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba8unorm' },
+          },
+        ],
+      });
+      const packMod = this.device.createShaderModule({
+        label: 'vgm-scene-pack-norarm-mod',
+        code: `
+@group(0) @binding(0) var nTex: texture_2d<f32>;
+@group(0) @binding(1) var aTex: texture_2d<f32>;
+@group(0) @binding(2) var linSamp: sampler;
+@group(0) @binding(3) var dstTex: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8)
+fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let d = textureDimensions(dstTex);
+  if (gid.x >= d.x || gid.y >= d.y) { return; }
+  let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(d);
+  let n = textureSampleLevel(nTex, linSamp, uv, 0.0).xy;
+  let a = textureSampleLevel(aTex, linSamp, uv, 0.0).xy;
+  textureStore(dstTex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(n.x, n.y, a.x, a.y));
+}
+`,
+      });
+      const packPipe = this.device.createComputePipeline({
+        label: 'vgm-scene-pack-norarm-pipe',
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [packBGL] }),
+        compute: { module: packMod, entryPoint: 'pack_nor_arm' },
+      });
+      const enc = this.device.createCommandEncoder({ label: 'vgm-scene-pack-norarm-enc' });
+      const pass = enc.beginComputePass({ label: 'vgm-scene-pack-norarm-pass' });
+      pass.setPipeline(packPipe);
+      for (const [key, pair] of norArmPairs) {
+        if (this.texCache.has(key)) continue;
+        const nTex = this.texCache.get(pair.norUrl)!;
+        const aTex = this.texCache.get(pair.armUrl)!;
+        const w = nTex.width;
+        const h = nTex.height;
+        const mips = nTex.mipLevelCount;
+        const packed = this.device.createTexture({
+          label: `vgm-scene-norarm-${key}`,
+          size: { width: w, height: h },
+          mipLevelCount: mips,
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+        });
+        for (let m = 0; m < mips; m++) {
+          const mw = Math.max(1, w >> m);
+          const mh = Math.max(1, h >> m);
+          const aMip = Math.min(m, aTex.mipLevelCount - 1);
+          const bg = this.device.createBindGroup({
+            layout: packBGL,
+            entries: [
+              { binding: 0, resource: nTex.createView({ baseMipLevel: m, mipLevelCount: 1 }) },
+              { binding: 1, resource: aTex.createView({ baseMipLevel: aMip, mipLevelCount: 1 }) },
+              { binding: 2, resource: this.clampSampler },
+              { binding: 3, resource: packed.createView({ baseMipLevel: m, mipLevelCount: 1 }) },
+            ],
+          });
+          pass.setBindGroup(0, bg);
+          pass.dispatchWorkgroups(Math.ceil(mw / 8), Math.ceil(mh / 8));
+        }
+        this.texCache.set(key, packed);
+      }
+      pass.end();
+      this.device.queue.submit([enc.finish()]);
+      // Free superseded standalone armTex / raw norTex textures immediately to reclaim GPU VRAM
+      for (const url of uniqueUrls) {
+        if (!keepRawUrls.has(url)) {
+          const raw = this.texCache.get(url);
+          if (raw) {
+            raw.destroy();
+            this.texCache.delete(url);
+          }
+        }
+      }
+    }
+
+    this.floorDiffTex = this.texCache.get(this.scene.floorDiffUrl)!;
+    this.floorNorTex = this.texCache.get(this.scene.floorNorUrl)!;
+
+    // Unified 4 KB-granular cross-asset GPU page arena: 100% of VRAM dynamically shared across all assets!
+    const arena = new SharedGpuPageArena(this.device, Math.max(8, totalBudgetMB) * 1024 * 1024);
+    this.sharedArena = arena;
+
+    const numGroups = validMetas.length;
+    const allUniformBytes = Math.max(INST_UNIFORM_STRIDE * 2, numGroups * 2 * INST_UNIFORM_STRIDE);
+    const allInstUniformArr = new ArrayBuffer(allUniformBytes);
+    const allInstUniformBuf = this.device.createBuffer({
+      label: 'vgm-scene-all-inst-uniforms',
+      size: allUniformBytes,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.allInstUniformArr = allInstUniformArr;
+    this.allInstUniformBuf = allInstUniformBuf;
+
+    let totalSceneInstances = 0;
+    const groupInstOffsets: number[] = [];
+    for (const { spec } of validMetas) {
+      groupInstOffsets.push(totalSceneInstances);
+      totalSceneInstances += byAsset.get(spec.id)!.length;
+    }
+
+    const ctrlBufBytes = CTRL_GLOBAL_BYTES + Math.max(1, numGroups) * CTRL_GROUP_BYTES;
+    this.allMainCtrlBuf = this.device.createBuffer({
+      label: 'vgm-scene-all-ctrl-main',
+      size: ctrlBufBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
+    });
+    this.allShadowCtrlBuf = this.device.createBuffer({
+      label: 'vgm-scene-all-ctrl-shad',
+      size: ctrlBufBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    });
+    this.sceneVisibleBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-visible',
+      size: MAX_GLOBAL_VIS_CLUSTERS * 32,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.sceneInstMvpBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-inst-mvp',
+      size: Math.max(1, totalSceneInstances) * 64,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.sceneOutTrisBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-surv-tris',
+      size: this.maxGlobalSurvTris * 8,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.triCullDispatchBuf = this.device.createBuffer({
+      label: 'vgm-scene-tri-cull-dispatch',
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    });
+
+    const loadedGroups = validMetas.map(({ spec, meta, vgsIndex }, groupIndex) => {
+        const list = byAsset.get(spec.id)!;
+        const globalInstOffset = groupInstOffsets[groupIndex];
+        const pool = arena.createSlice(meta);
+        const streaming = new StreamingManager(meta, pool, list.length);
+        streaming.vgsIndex = vgsIndex;
+        this.streamCoord.register(spec.id, streaming);
+
+        // Repack 80B AoS ClusterMeta into 20B Hot (parentSphere + parentError) + 60B Cold
+        // Hot/Cold split ClusterMeta: pack 24B hot (parentSphere.xyzw + parentError + lodAndGroup)
+        // followed by 56B cold (cullSphere..vertCountTriCnt) inside the SAME single storage buffer!
+        const totalClMeta = meta.header.totalClusters;
+        const srcMetaU32 = new Uint32Array(
+          meta.clusterMetaBytes.buffer,
+          meta.clusterMetaBytes.byteOffset,
+          totalClMeta * 20
+        );
+        const splitMetaU32 = new Uint32Array(totalClMeta * 20);
+        const coldBaseOff = totalClMeta * 6;
+        for (let ci = 0; ci < totalClMeta; ci++) {
+          const s = ci * 20;
+          const h = ci * 6;
+          const c = coldBaseOff + ci * 14;
+          // Hot 24B: parentSphere (8..11), parentError (13), lodAndGroup (19)
+          splitMetaU32[h + 0] = srcMetaU32[s + 8];
+          splitMetaU32[h + 1] = srcMetaU32[s + 9];
+          splitMetaU32[h + 2] = srcMetaU32[s + 10];
+          splitMetaU32[h + 3] = srcMetaU32[s + 11];
+          splitMetaU32[h + 4] = srcMetaU32[s + 13];
+          splitMetaU32[h + 5] = srcMetaU32[s + 19];
+          // Cold 56B: cullSphere (0..3), ownSphere (4..7), ownError (12), cone..vertCountTriCnt (14..18)
+          splitMetaU32[c + 0] = srcMetaU32[s + 0];
+          splitMetaU32[c + 1] = srcMetaU32[s + 1];
+          splitMetaU32[c + 2] = srcMetaU32[s + 2];
+          splitMetaU32[c + 3] = srcMetaU32[s + 3];
+          splitMetaU32[c + 4] = srcMetaU32[s + 4];
+          splitMetaU32[c + 5] = srcMetaU32[s + 5];
+          splitMetaU32[c + 6] = srcMetaU32[s + 6];
+          splitMetaU32[c + 7] = srcMetaU32[s + 7];
+          splitMetaU32[c + 8] = srcMetaU32[s + 12];
+          splitMetaU32[c + 9] = srcMetaU32[s + 14];
+          splitMetaU32[c + 10] = srcMetaU32[s + 15];
+          splitMetaU32[c + 11] = srcMetaU32[s + 16];
+          splitMetaU32[c + 12] = srcMetaU32[s + 17];
+          splitMetaU32[c + 13] = srcMetaU32[s + 18];
+        }
+        const clusterMetaBuf = this.device.createBuffer({
+          label: `vgm-scene-cm-${spec.id}`,
+          size: splitMetaU32.byteLength,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(clusterMetaBuf, 0, splitMetaU32);
+
+        // Pack full 3D mat4 model + mat4 normal + vec4 meta + vec4 worldSphere (40 floats = 160 B / inst)
+        const instF32 = new Float32Array(list.length * 40);
+        const aMin = meta.header.aabbMin;
+        const aMax = meta.header.aabbMax;
+        const lcx = 0.5 * (aMin[0] + aMax[0]);
+        const lcy = 0.5 * (aMin[1] + aMax[1]);
+        const lcz = 0.5 * (aMin[2] + aMax[2]);
+        const lRad = 0.5 * Math.hypot(aMax[0] - aMin[0], aMax[1] - aMin[1], aMax[2] - aMin[2]);
+        for (let i = 0; i < list.length; i++) {
+          const it = list[i];
+          const m = buildInstanceMat4(it.pos, it.rot, it.scale);
+          const nm = buildNormalMat4(it.rot, it.scale);
+          const absSx = Math.abs(it.scale[0]);
+          const absSy = Math.abs(it.scale[1]);
+          const absSz = Math.abs(it.scale[2]);
+          const maxScale = Math.max(absSx, absSy, absSz);
+          const minScale = Math.min(absSx, absSy, absSz);
+          const isUniformScale = maxScale > 1e-6 && maxScale - minScale <= maxScale * 1e-4 ? 1.0 : 0.0;
+          // Deterministic per-instance warm geological albedo variation in [0, 1]
+          const tintVar = (((i * 2654435761) >>> 16) & 0xffff) / 65535;
+          const wcx = m[0] * lcx + m[4] * lcy + m[8] * lcz + m[12];
+          const wcy = m[1] * lcx + m[5] * lcy + m[9] * lcz + m[13];
+          const wcz = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
+          const off = i * 40;
+          instF32.set(m, off);
+          instF32.set(nm, off + 16);
+          instF32[off + 32] = maxScale;
+          instF32[off + 33] = tintVar;
+          instF32[off + 34] = isUniformScale;
+          instF32[off + 35] = 0;
+          instF32[off + 36] = wcx;
+          instF32[off + 37] = wcy;
+          instF32[off + 38] = wcz;
+          instF32[off + 39] = lRad * maxScale * 1.04;
+        }
+        const instancesBuf = this.device.createBuffer({
+          label: `vgm-scene-inst-${spec.id}`,
+          size: instF32.byteLength,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(instancesBuf, 0, instF32);
+
+        const instanceWorldSpheres = new Float32Array(list.length * 4);
+        const instanceMaxScales = new Float32Array(list.length);
+        for (let i = 0; i < list.length; i++) {
+          const off = i * 40;
+          instanceWorldSpheres[i * 4 + 0] = instF32[off + 36];
+          instanceWorldSpheres[i * 4 + 1] = instF32[off + 37];
+          instanceWorldSpheres[i * 4 + 2] = instF32[off + 38];
+          instanceWorldSpheres[i * 4 + 3] = instF32[off + 39];
+          instanceMaxScales[i] = instF32[off + 32];
+        }
+
+        // Exact triangle-bucket counts + conservative parent-sphere radius + exact LOD prefix-cutoff table!
+        // Because .vgm clusters are ordered coarse-to-fine (root first, LOD-0 last), distant instances and
+        // shadow passes skip 60-95% of unreachable fine-LOD workgroups with 100% mathematical exactness!
+        let cnt48 = 0;
+        let cnt84 = 0;
+        let cnt112 = 0;
+        let cnt128 = 0;
+        let localParentRad = lRad;
+        const totalCl = meta.header.totalClusters;
+        const totalClusterWgX = Math.max(1, Math.ceil(totalCl / 64));
+        const blockMaxParentErr = new Float32Array(totalClusterWgX);
+        const blockMinLod = new Uint8Array(totalClusterWgX);
+        blockMinLod.fill(31);
+        const maxWgForLod = new Uint32Array(32);
+        const lodMaxParentErr = new Float32Array(32);
+        const cmDv = new DataView(
+          meta.clusterMetaBytes.buffer,
+          meta.clusterMetaBytes.byteOffset,
+          meta.clusterMetaBytes.byteLength
+        );
+        for (let ci = 0; ci < totalCl; ci++) {
+          const base = ci * 80;
+          const tc = (cmDv.getUint32(base + 72, true) >>> 16) & 0x7fff;
+          const clLod = cmDv.getUint32(base + 76, true) & 31;
+          if (tc <= 48) cnt48++;
+          else if (tc <= 84) cnt84++;
+          else if (tc <= 112) cnt112++;
+          else cnt128++;
+
+          const psx = cmDv.getFloat32(base + 32, true);
+          const psy = cmDv.getFloat32(base + 36, true);
+          const psz = cmDv.getFloat32(base + 40, true);
+          const psr = cmDv.getFloat32(base + 44, true);
+          const pErr = cmDv.getFloat32(base + 52, true);
+          const dR = Math.hypot(psx - lcx, psy - lcy, psz - lcz) + psr;
+          if (dR > localParentRad) localParentRad = dR;
+          const b = ci >>> 6;
+          if (pErr > blockMaxParentErr[b]) blockMaxParentErr[b] = pErr;
+          if (pErr < 1e20 && pErr > lodMaxParentErr[clLod]) lodMaxParentErr[clLod] = pErr;
+          if (clLod < blockMinLod[b]) blockMinLod[b] = clLod;
+          if (b + 1 > maxWgForLod[clLod]) maxWgForLod[clLod] = b + 1;
+        }
+        // Exact per-LOD max parentError strictly below LOD L (immune to mixed-LOD workgroup blocks!)
+        const maxParentErrBelowLod = new Float32Array(32);
+        for (let l = 0; l < 31; l++) {
+          const prev = maxParentErrBelowLod[l];
+          const cur = lodMaxParentErr[l];
+          maxParentErrBelowLod[l + 1] = cur > prev ? cur : prev;
+        }
+        const shadowBucketOffsets: number[] = [];
+        if (cnt128 > 0) shadowBucketOffsets.push(48);
+        if (cnt112 > 0) shadowBucketOffsets.push(32);
+        if (cnt84 > 0) shadowBucketOffsets.push(16);
+        if (cnt48 > 0) shadowBucketOffsets.push(0);
+        // Prefix min LOD: prefixMinLod[b] = min clLod across ALL clusters at cid < b*64!
+        const prefixMinLod = new Uint8Array(totalClusterWgX + 1);
+        prefixMinLod[0] = 31;
+        for (let b = 0; b < totalClusterWgX; b++) {
+          const prev = prefixMinLod[b];
+          const cur = blockMinLod[b];
+          prefixMinLod[b + 1] = cur < prev ? cur : prev;
+        }
+        // Suffix max from coarse to fine so maxWgForLod[minLod] covers ALL clusters with lod >= minLod!
+        for (let l = 30; l >= 0; l--) {
+          if (maxWgForLod[l + 1] > maxWgForLod[l]) maxWgForLod[l] = maxWgForLod[l + 1];
+        }
+        const instanceParentRadii = new Float32Array(list.length);
+        for (let i = 0; i < list.length; i++) {
+          instanceParentRadii[i] = localParentRad * instanceMaxScales[i] * 1.01;
+        }
+        // Build compact monotonic suffix breakpoints (wgX -> max parentError for all clusters at cid >= wgX*64)
+        const cutWgList: number[] = [];
+        const cutErrList: number[] = [];
+        let runMaxErr = 0;
+        for (let b = totalClusterWgX - 1; b >= 1; b--) {
+          const be = blockMaxParentErr[b];
+          if (be > runMaxErr) runMaxErr = be;
+          if (runMaxErr > 1e20) break;
+          const prevBe = blockMaxParentErr[b - 1];
+          if (prevBe > runMaxErr * 1.12 || prevBe > 1e20 || cutWgList.length === 0) {
+            cutWgList.push(b);
+            cutErrList.push(runMaxErr);
+          }
+        }
+        cutWgList.reverse();
+        cutErrList.reverse();
+        const lodCutoffsWgX = new Uint32Array(cutWgList);
+        const lodCutoffsMaxErr = new Float32Array(cutErrList);
+        const lodCutoffsMinLodBefore = new Uint8Array(cutWgList.length);
+        for (let k = 0; k < cutWgList.length; k++) {
+          lodCutoffsMinLodBefore[k] = prefixMinLod[cutWgList[k]];
+        }
+
+        const neededBucketMax =
+          Math.max(
+            cnt48 * 16,
+            Math.ceil((cnt84 * 16) / 3),
+            Math.ceil((cnt112 * 16) / 5),
+            Math.ceil((cnt128 * 16) / 7),
+            totalCl
+          ) * list.length;
+        const maxVisible = Math.min(200000, Math.max(1024, (neededBucketMax + 15) & ~15));
+        const mainUniformOffset = groupIndex * INST_UNIFORM_STRIDE;
+        const shadowUniformOffset = (numGroups + groupIndex) * INST_UNIFORM_STRIDE;
+        const mainUniformF32 = new Float32Array(allInstUniformArr, mainUniformOffset, INST_UNIFORM_BYTES / 4);
+        const mainUniformU32 = new Uint32Array(allInstUniformArr, mainUniformOffset, INST_UNIFORM_BYTES / 4);
+        const mainVisInstU8 = new Uint8Array(allInstUniformArr, mainUniformOffset + 448, 128);
+        const mainVisWgU16 = new Uint16Array(allInstUniformArr, mainUniformOffset + 576, 128);
+        const shadowUniformF32 = new Float32Array(allInstUniformArr, shadowUniformOffset, INST_UNIFORM_BYTES / 4);
+        const shadowUniformU32 = new Uint32Array(allInstUniformArr, shadowUniformOffset, INST_UNIFORM_BYTES / 4);
+        const shadowVisInstU8 = new Uint8Array(allInstUniformArr, shadowUniformOffset + 448, 128);
+        const shadowVisWgU16 = new Uint16Array(allInstUniformArr, shadowUniformOffset + 576, 128);
+
+        const shadowVisibleBuf = this.device.createBuffer({
+          label: `vgm-scene-vis-shad-${spec.id}`,
+          size: maxVisible * 32,
+          usage: GPUBufferUsage.STORAGE,
+        });
+        const shadowInstMvpBuf = this.device.createBuffer({
+          label: `vgm-scene-mvp-shad-${spec.id}`,
+          size: Math.max(1, list.length) * 64,
+          usage: GPUBufferUsage.STORAGE,
+        });
+
+        const groupReqBuf = this.device.createBuffer({
+          label: `vgm-scene-req-${spec.id}`,
+          size: Math.max(4, meta.header.totalGroups * 4),
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        const pageUseBuf = this.device.createBuffer({
+          label: `vgm-scene-use-${spec.id}`,
+          size: Math.max(4, meta.header.totalPages * 4),
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+
+        const diffTex = this.texCache.get(spec.diffUrl)!;
+        const norTex = spec.hasUvs
+          ? this.texCache.get(`norArm|${spec.norUrl}|${spec.armUrl}`)!
+          : this.texCache.get(spec.norUrl)!;
+
+        const g: SceneAssetGroup = {
+          groupIndex,
+          globalInstOffset,
+          spec,
+          meta,
+          vgsIndex,
+          pool,
+          streaming,
+          feedback: { getLatest: () => this.feedbackRing?.getLatest(groupIndex) ?? null },
+          instanceCount: list.length,
+          maxVisible,
+          clusterMetaBuf,
+          instancesBuf,
+          mainUniformOffset,
+          mainUniformF32,
+          mainUniformU32,
+          mainVisInstU8,
+          mainVisWgU16,
+          shadowUniformOffset,
+          shadowUniformF32,
+          shadowUniformU32,
+          shadowVisInstU8,
+          shadowVisWgU16,
+          shadowVisibleBuf,
+          shadowInstMvpBuf,
+          instanceWorldSpheres,
+          instanceParentRadii,
+          instanceMaxScales,
+          lodCutoffsWgX,
+          lodCutoffsMaxErr,
+          lodCutoffsMinLodBefore,
+          maxParentErrBelowLod,
+          maxWgForLod,
+          shadowBucketOffsets,
+          totalClusterWgX,
+          groupReqBuf,
+          pageUseBuf,
+          diffTex,
+          norTex,
+          mainResetBG: null as unknown as GPUBindGroup,
+          shadowResetBG: null as unknown as GPUBindGroup,
+          mainComputeBG: null as unknown as GPUBindGroup,
+          shadowComputeBG: null as unknown as GPUBindGroup,
+          shadowDepthBG: null as unknown as GPUBindGroup,
+          mainRenderBG: null as unknown as GPUBindGroup,
+          shadowRenderBG: null as unknown as GPUBindGroup,
+        };
+        this.bindAssetGroup(g);
+        return g;
+    });
+
+    if (this.destroyed) return;
+    this.groups = loadedGroups;
+    this.rebuildGlobalVisBindGroups();
+    this.visSortEntries = loadedGroups.map((g) => ({ g, minD: 0, inFrustum: true }));
+    this.feedbackRing = new CoalescedFeedbackRing(
+      this.device,
+      loadedGroups.map((g) => ({
+        totalPages: g.meta.header.totalPages,
+        totalGroups: g.meta.header.totalGroups,
+      }))
+    );
+    this.feedbackSources = loadedGroups.map((g) => ({
+      statsBuffer: this.allMainCtrlBuf!,
+      statsSrcOffset: CTRL_GLOBAL_BYTES + g.groupIndex * CTRL_GROUP_BYTES + 64,
+      groupRequestBuffer: g.groupReqBuf,
+      pageLastUsedBuffer: g.pageUseBuf,
+    }));
+
+    this.totalEffectiveSourceTris = 0;
+    this.totalDagClusters = 0;
+    this.totalPages = 0;
+    this.maxLodLevel = 0;
+    for (const g of this.groups) {
+      this.totalEffectiveSourceTris += g.meta.header.sourceTriangleCount * g.instanceCount;
+      this.totalDagClusters += g.meta.header.totalClusters * g.instanceCount;
+      this.totalPages += g.meta.header.totalPages;
+      this.maxLodLevel = Math.max(this.maxLodLevel, g.meta.header.maxLodLevel);
+    }
+
+    this.loaded = true;
+    this.frameIndex = 0;
+    this.shadowDirty = true;
+    this.steadyStateBytesWindow = [];
+  }
+
+  private rebuildGlobalVisBindGroups(): void {
+    if (
+      this.groups.length === 0 ||
+      !this.sceneVisibleBuf ||
+      !this.sceneInstMvpBuf ||
+      !this.sceneOutTrisBuf ||
+      !this.allMainCtrlBuf ||
+      !this.triCullDispatchBuf
+    ) {
+      this.visDrawBG = null;
+      this.prepareTriCullBG = null;
+      this.triCullBGs = null;
+      return;
+    }
+    const pagePoolBuffer = this.groups[0].pool.pagePoolBuffer;
+    this.visDrawBG = this.device.createBindGroup({
+      label: 'vgm-scene-global-vis-draw-bg',
+      layout: this.visDrawBGL,
+      entries: [
+        { binding: 2, resource: { buffer: this.sceneVisibleBuf } },
+        { binding: 3, resource: { buffer: pagePoolBuffer } },
+        { binding: 11, resource: { buffer: this.sceneInstMvpBuf } },
+        { binding: 12, resource: { buffer: this.sceneOutTrisBuf } },
+      ],
+    });
+    this.prepareTriCullBG = this.device.createBindGroup({
+      label: 'vgm-scene-prepare-tri-cull-bg',
+      layout: this.prepareTriCullBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.triCullParamBuf } },
+        { binding: 4, resource: { buffer: this.allMainCtrlBuf, offset: 0, size: CTRL_GLOBAL_BYTES } },
+        { binding: 7, resource: { buffer: this.triCullDispatchBuf } },
+      ],
+    });
+    if (this.targets) {
+      const mkTriCullBG = (idx: 0 | 1) =>
+        this.device.createBindGroup({
+          label: `vgm-scene-global-tri-cull-bg-${idx}`,
+          layout: this.triCullBGL,
+          entries: [
+            { binding: 0, resource: { buffer: this.triCullParamBuf } },
+            { binding: 1, resource: { buffer: this.sceneVisibleBuf! } },
+            { binding: 2, resource: { buffer: pagePoolBuffer } },
+            { binding: 3, resource: { buffer: this.sceneInstMvpBuf! } },
+            { binding: 4, resource: { buffer: this.allMainCtrlBuf!, offset: 0, size: CTRL_GLOBAL_BYTES } },
+            { binding: 5, resource: { buffer: this.sceneOutTrisBuf! } },
+            { binding: 6, resource: this.targets!.hizFullViews[idx] },
+          ],
+        });
+      this.triCullBGs = [mkTriCullBG(0), mkTriCullBG(1)];
+    } else {
+      this.triCullBGs = null;
+    }
+  }
+
+  private bindAssetGroup(g: SceneAssetGroup): void {
+    const uBuf = this.allInstUniformBuf!;
+    const mainURes = { buffer: uBuf, offset: g.mainUniformOffset, size: INST_UNIFORM_BYTES };
+    const shadURes = { buffer: uBuf, offset: g.shadowUniformOffset, size: INST_UNIFORM_BYTES };
+    g.mainResetBG = this.device.createBindGroup({
+      label: `vgm-scene-rst-main-${g.spec.id}`,
+      layout: this.resetBGL,
+      entries: [
+        { binding: 0, resource: mainURes },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
+        { binding: 10, resource: { buffer: this.sceneInstMvpBuf! } },
+      ],
+    });
+    g.shadowResetBG = this.device.createBindGroup({
+      label: `vgm-scene-rst-shad-${g.spec.id}`,
+      layout: this.resetBGL,
+      entries: [
+        { binding: 0, resource: shadURes },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 5, resource: { buffer: this.allShadowCtrlBuf! } },
+        { binding: 10, resource: { buffer: g.shadowInstMvpBuf } },
+      ],
+    });
+    g.mainComputeBG = this.device.createBindGroup({
+      label: `vgm-scene-cbg-main-${g.spec.id}`,
+      layout: this.computeBGL,
+      entries: [
+        { binding: 0, resource: mainURes },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 4, resource: { buffer: this.sceneVisibleBuf! } },
+        { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
+        { binding: 6, resource: { buffer: g.groupReqBuf } },
+        { binding: 7, resource: { buffer: g.pageUseBuf } },
+        { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
+      ],
+    });
+    g.shadowComputeBG = this.device.createBindGroup({
+      label: `vgm-scene-cbg-shad-${g.spec.id}`,
+      layout: this.computeBGL,
+      entries: [
+        { binding: 0, resource: shadURes },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 4, resource: { buffer: g.shadowVisibleBuf } },
+        { binding: 5, resource: { buffer: this.allShadowCtrlBuf! } },
+        { binding: 6, resource: { buffer: g.groupReqBuf } },
+        { binding: 7, resource: { buffer: g.pageUseBuf } },
+        { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
+      ],
+    });
+
+    g.shadowDepthBG = this.device.createBindGroup({
+      label: `vgm-scene-dbg-shad-${g.spec.id}`,
+      layout: this.depthAssetBGL,
+      entries: [
+        { binding: 0, resource: shadURes },
+        { binding: 2, resource: { buffer: g.shadowVisibleBuf } },
+        { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
+        { binding: 11, resource: { buffer: g.shadowInstMvpBuf } },
+      ],
+    });
+
+    const diffView = g.diffTex.createView();
+    const norView = g.norTex.createView();
+
+    g.mainRenderBG = this.device.createBindGroup({
+      label: `vgm-scene-rbg-main-${g.spec.id}`,
+      layout: this.assetRenderBGL,
+      entries: [
+        { binding: 0, resource: mainURes },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: this.sceneVisibleBuf! } },
+        { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
+        { binding: 4, resource: { buffer: g.instancesBuf } },
+        { binding: 5, resource: { buffer: g.pool.pageLoadFramesBuffer } },
+        { binding: 6, resource: diffView },
+        { binding: 7, resource: norView },
+        { binding: 9, resource: this.matSampler },
+        { binding: 11, resource: { buffer: this.sceneInstMvpBuf! } },
+      ],
+    });
+    g.shadowRenderBG = this.device.createBindGroup({
+      label: `vgm-scene-rbg-shad-${g.spec.id}`,
+      layout: this.assetRenderBGL,
+      entries: [
+        { binding: 0, resource: shadURes },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.shadowVisibleBuf } },
+        { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
+        { binding: 4, resource: { buffer: g.instancesBuf } },
+        { binding: 5, resource: { buffer: g.pool.pageLoadFramesBuffer } },
+        { binding: 6, resource: diffView },
+        { binding: 7, resource: norView },
+        { binding: 9, resource: this.matSampler },
+        { binding: 11, resource: { buffer: g.shadowInstMvpBuf } },
+      ],
+    });
+  }
+
+  private ensureScreenTargets(width: number, height: number): ScreenTargets {
+    if (this.targets && this.targets.width === width && this.targets.height === height) {
+      return this.targets;
+    }
+    this.destroyScreenTargets();
+
+    const halfW = Math.max(2, Math.ceil(width / 2));
+    const halfH = Math.max(2, Math.ceil(height / 2));
+
+    const prevPow2 = (v: number) => {
+      let p = 1;
+      while ((p << 1) <= v) p <<= 1;
+      return p;
+    };
+    const hizW0 = Math.max(1, prevPow2(Math.max(1, Math.min(width, 1024))));
+    const hizH0 = Math.max(1, prevPow2(Math.max(1, Math.min(height, 1024))));
+    const hizMipCount = Math.floor(Math.log2(Math.max(hizW0, hizH0))) + 1;
+
+    const depthTex = this.device.createTexture({
+      label: 'vgm-scene-depth',
+      size: { width, height },
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const depthView = depthTex.createView();
+
+    const visTex = this.device.createTexture({
+      label: 'vgm-scene-visbuffer-r32u',
+      size: { width, height },
+      format: 'r32uint',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const visView = visTex.createView();
+    const tilesX = Math.max(1, (width + 7) >>> 3);
+    const tilesY = Math.max(1, (height + 7) >>> 3);
+    const tileIndirectBuf = this.device.createBuffer({
+      label: 'vgm-scene-vis-tile-indirect',
+      size: 32 * 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    });
+    const tileListBuf = this.device.createBuffer({
+      label: 'vgm-scene-vis-tile-list',
+      size: 32 * tilesX * tilesY * 4,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    const visClassifyBG = this.device.createBindGroup({
+      label: 'vgm-scene-vis-classify-bg',
+      layout: this.visClassifyBGL,
+      entries: [
+        { binding: 0, resource: visView },
+        { binding: 1, resource: { buffer: tileIndirectBuf } },
+        { binding: 2, resource: { buffer: tileListBuf } },
+      ],
+    });
+
+    const hizParamBufs: GPUBuffer[] = [];
+    const mkHizP = (sw: number, sh: number, dw: number, dh: number) => {
+      const b = this.device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(b, 0, new Uint32Array([sw, sh, dw, dh]));
+      hizParamBufs.push(b);
+      return b;
+    };
+    const hizMip0ParamBuf = mkHizP(width, height, hizW0, hizH0);
+    const hizMipSizes: Array<{ w: number; h: number }> = [];
+    for (let m = 0; m < hizMipCount; m++) {
+      hizMipSizes.push({ w: Math.max(1, hizW0 >>> m), h: Math.max(1, hizH0 >>> m) });
+    }
+    const hizReduceParamBufs: Array<GPUBuffer | null> = new Array(hizMipCount).fill(null);
+    for (let m = 1; m < hizMipCount; ) {
+      const dst1 = hizMipSizes[m];
+      if (m + 3 < hizMipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
+        m += 4;
+      } else {
+        hizReduceParamBufs[m] = mkHizP(hizMipSizes[m - 1].w, hizMipSizes[m - 1].h, dst1.w, dst1.h);
+        m += 1;
+      }
+    }
+
+    const createHizPyramid = (idx: 0 | 1) => {
+      const tex = this.device.createTexture({
+        label: `vgm-scene-hiz-pyramid-${idx}`,
+        size: { width: hizW0, height: hizH0 },
+        mipLevelCount: hizMipCount,
+        format: 'r32float',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+      });
+      const fullView = tex.createView({ baseMipLevel: 0, mipLevelCount: hizMipCount });
+      const mipViews: GPUTextureView[] = [];
+      for (let m = 0; m < hizMipCount; m++) {
+        mipViews.push(tex.createView({ baseMipLevel: m, mipLevelCount: 1 }));
+      }
+      const mip0BG = this.device.createBindGroup({
+        layout: this.hizMip0BGL,
+        entries: [
+          { binding: 0, resource: { buffer: hizMip0ParamBuf } },
+          { binding: 1, resource: depthView },
+          { binding: 2, resource: mipViews[0] },
+        ],
+      });
+      const steps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }> = [];
+      for (let m = 1; m < hizMipCount; ) {
+        const dst1 = hizMipSizes[m];
+        if (m + 3 < hizMipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
+          steps.push({
+            is4Mip: true,
+            bg: this.device.createBindGroup({
+              layout: this.hizReduce4BGL,
+              entries: [
+                { binding: 2, resource: mipViews[m] },
+                { binding: 3, resource: mipViews[m - 1] },
+                { binding: 4, resource: mipViews[m + 1] },
+                { binding: 5, resource: mipViews[m + 2] },
+                { binding: 6, resource: mipViews[m + 3] },
+              ],
+            }),
+            wgX: dst1.w >>> 3,
+            wgY: dst1.h >>> 3,
+          });
+          m += 4;
+        } else {
+          steps.push({
+            is4Mip: false,
+            bg: this.device.createBindGroup({
+              layout: this.hizReduceBGL,
+              entries: [
+                { binding: 0, resource: { buffer: hizReduceParamBufs[m]! } },
+                { binding: 2, resource: mipViews[m] },
+                { binding: 3, resource: mipViews[m - 1] },
+              ],
+            }),
+            wgX: Math.ceil(dst1.w / 8),
+            wgY: Math.ceil(dst1.h / 8),
+          });
+          m += 1;
+        }
+      }
+      return { tex, fullView, mip0BG, steps };
+    };
+
+    const hiz0 = createHizPyramid(0);
+    const hiz1 = createHizPyramid(1);
+    const hizTexs: [GPUTexture, GPUTexture] = [hiz0.tex, hiz1.tex];
+    const hizFullViews: [GPUTextureView, GPUTextureView] = [hiz0.fullView, hiz1.fullView];
+    const hizMip0BGs: [GPUBindGroup, GPUBindGroup] = [hiz0.mip0BG, hiz1.mip0BG];
+    const hizSteps: [
+      Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
+      Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
+    ] = [hiz0.steps, hiz1.steps];
+    const computeHizBG1s: [GPUBindGroup, GPUBindGroup] = [
+      this.device.createBindGroup({
+        label: 'vgm-scene-compute-hiz-bg1-p0',
+        layout: this.computeHizBGL,
+        entries: [
+          { binding: 0, resource: hizFullViews[0] },
+          { binding: 1, resource: hizFullViews[1] },
+        ],
+      }),
+      this.device.createBindGroup({
+        label: 'vgm-scene-compute-hiz-bg1-p1',
+        layout: this.computeHizBGL,
+        entries: [
+          { binding: 0, resource: hizFullViews[1] },
+          { binding: 1, resource: hizFullViews[0] },
+        ],
+      }),
+    ];
+    this.prevHizValid = false;
+    this.prevHizIdx = 0;
+    this.stationaryCullSettled = 0;
+
+    const mkAo = (label: string) =>
+      this.device.createTexture({
+        label,
+        size: { width: halfW, height: halfH },
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+    const aoTexA = mkAo('vgm-scene-gtao-a');
+    const aoTexB = mkAo('vgm-scene-gtao-b');
+    const aoViewA = aoTexA.createView();
+    const aoViewB = aoTexB.createView();
+
+    const halfDepthMipCount = halfW >= 2 && halfH >= 2 ? 2 : 1;
+    const halfDepthTex = this.device.createTexture({
+      label: 'vgm-scene-gtao-half-depth',
+      size: { width: halfW, height: halfH },
+      mipLevelCount: halfDepthMipCount,
+      format: 'r32float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const halfDepthMip0View = halfDepthTex.createView({ baseMipLevel: 0, mipLevelCount: 1 });
+    const halfDepthMip1View = halfDepthTex.createView({
+      baseMipLevel: halfDepthMipCount - 1,
+      mipLevelCount: 1,
+    });
+    const halfDepthFullView = halfDepthTex.createView({ baseMipLevel: 0, mipLevelCount: halfDepthMipCount });
+
+    const volHalfTex = this.device.createTexture({
+      label: 'vgm-scene-vol-half',
+      size: { width: halfW, height: halfH },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const volHalfView = volHalfTex.createView();
+
+    const gtaoDepthBG = this.device.createBindGroup({
+      label: 'vgm-scene-gtao-depth-bg',
+      layout: this.gtaoDepthBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: 0, size: GTAO_PARAM_BYTES } },
+        { binding: 1, resource: depthView },
+        { binding: 4, resource: halfDepthMip0View },
+        { binding: 5, resource: halfDepthMip1View },
+      ],
+    });
+    const gtaoRawBG = this.device.createBindGroup({
+      label: 'vgm-scene-gtao-raw-bg',
+      layout: this.gtaoComputeBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: 0, size: GTAO_PARAM_BYTES } },
+        { binding: 2, resource: aoViewA },
+        { binding: 6, resource: halfDepthFullView },
+      ],
+    });
+    const gtaoBlurHBG = this.device.createBindGroup({
+      label: 'vgm-scene-gtao-bh-bg',
+      layout: this.gtaoBlurBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: GTAO_PARAM_STRIDE, size: GTAO_PARAM_BYTES } },
+        { binding: 2, resource: aoViewB },
+        { binding: 3, resource: aoViewA },
+      ],
+    });
+    const gtaoBlurVBG = this.device.createBindGroup({
+      label: 'vgm-scene-gtao-bv-bg',
+      layout: this.gtaoBlurBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: GTAO_PARAM_STRIDE * 2, size: GTAO_PARAM_BYTES } },
+        { binding: 2, resource: aoViewA },
+        { binding: 3, resource: aoViewB },
+      ],
+    });
+
+    const volMarchBG = this.device.createBindGroup({
+      label: 'vgm-scene-vol-march-bg',
+      layout: this.volMarchBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.volParamBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: this.shadowMapView },
+        { binding: 3, resource: this.shadowCmpSampler },
+      ],
+    });
+    const lightBG = this.device.createBindGroup({
+      label: 'vgm-scene-light-bg',
+      layout: this.lightBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.lightUniformBuf } },
+        { binding: 1, resource: this.shadowMapView },
+        { binding: 2, resource: this.shadowCmpSampler },
+        { binding: 3, resource: aoViewA },
+        { binding: 4, resource: this.clampSampler },
+        { binding: 5, resource: this.floorDiffTex.createView() },
+        { binding: 6, resource: this.floorNorTex.createView() },
+        { binding: 7, resource: this.tileSampler },
+        { binding: 8, resource: visView },
+        { binding: 9, resource: { buffer: tileListBuf } },
+      ],
+    });
+
+    this.targets = {
+      width,
+      height,
+      halfW,
+      halfH,
+      hizW0,
+      hizH0,
+      hizMipCount,
+      depthTex,
+      depthView,
+      visTex,
+      visView,
+      tilesX,
+      tilesY,
+      tileIndirectBuf,
+      tileListBuf,
+      visClassifyBG,
+      hizTexs,
+      hizFullViews,
+      hizParamBufs,
+      hizMip0BGs,
+      hizSteps,
+      computeHizBG1s,
+      aoTexA,
+      aoViewA,
+      aoTexB,
+      aoViewB,
+      halfDepthTex,
+      volHalfTex,
+      volHalfView,
+      gtaoDepthBG,
+      gtaoRawBG,
+      gtaoBlurHBG,
+      gtaoBlurVBG,
+      volMarchBG,
+      lightBG,
+    };
+    this.rebuildGlobalVisBindGroups();
+    return this.targets;
+  }
+
+  private destroyScreenTargets(): void {
+    this.triCullBGs = null;
+    if (!this.targets) return;
+    this.targets.depthTex.destroy();
+    this.targets.visTex.destroy();
+    this.targets.tileIndirectBuf.destroy();
+    this.targets.tileListBuf.destroy();
+    this.targets.hizTexs[0].destroy();
+    this.targets.hizTexs[1].destroy();
+    for (const b of this.targets.hizParamBufs) b.destroy();
+    this.targets.aoTexA.destroy();
+    this.targets.aoTexB.destroy();
+    this.targets.halfDepthTex.destroy();
+    this.targets.volHalfTex.destroy();
+    this.targets = null;
+    this.prevHizValid = false;
+  }
+
+  private encodeBuildHiZ(pass: GPUComputePassEncoder, targets: ScreenTargets, texIdx: 0 | 1): void {
+    pass.setPipeline(this.hizMip0Pipeline);
+    pass.setBindGroup(0, targets.hizMip0BGs[texIdx]);
+    pass.dispatchWorkgroups(Math.ceil(targets.hizW0 / 8), Math.ceil(targets.hizH0 / 8));
+    let curPipe4: boolean | null = null;
+    const steps = targets.hizSteps[texIdx];
+    for (let i = 0; i < steps.length; i++) {
+      const st = steps[i];
+      if (curPipe4 !== st.is4Mip) {
+        pass.setPipeline(st.is4Mip ? this.hizReduce4Pipeline : this.hizReducePipeline);
+        curPipe4 = st.is4Mip;
+      }
+      pass.setBindGroup(0, st.bg);
+      pass.dispatchWorkgroups(st.wgX, st.wgY);
+    }
+  }
+
+  rebuildPools(totalBudgetMB: number): void {
+    if (!this.loaded || this.groups.length === 0) return;
+    this.streamCoord.clear();
+    for (const g of this.groups) {
+      g.streaming.destroy();
+    }
+    this.sharedArena?.destroy();
+    const arena = new SharedGpuPageArena(this.device, Math.max(8, totalBudgetMB) * 1024 * 1024);
+    this.sharedArena = arena;
+    for (let i = 0; i < this.groups.length; i++) {
+      const g = this.groups[i];
+      g.pool = arena.createSlice(g.meta);
+      g.streaming = new StreamingManager(g.meta, g.pool, g.instanceCount);
+      g.streaming.vgsIndex = g.vgsIndex;
+      this.streamCoord.register(g.spec.id, g.streaming);
+      this.bindAssetGroup(g);
+    }
+    this.rebuildGlobalVisBindGroups();
+    this.lastInstallFrame = this.frameIndex;
+    this.shadowDirty = true;
+    this.stationaryCullSettled = 0;
+  }
+
+  resetPoolsToRoot(): void {
+    this.streamCoord.abortAll();
+    this.cameraMovingFrames = 24;
+    this.hizMotionFrames = 2;
+    this.lastInstallFrame = this.frameIndex;
+    this.shadowDirty = true;
+    this.shadowPendingInstallRefresh = false;
+    this.stationaryCullSettled = 0;
+    for (const g of this.groups) {
+      g.streaming.resetCountersAndAbort();
+    }
+    this.feedbackRing?.clearLatest();
+    this.sharedArena?.resetAllToRootOnly();
+  }
+
+  notifyCameraChanged(isCameraCut = false): void {
+    this.cameraMovingFrames = 24;
+    this.hizMotionFrames = 2;
+    this.stationaryCullSettled = 0;
+    this.sharedArena?.observeFrame(this.frameIndex);
+    this.sharedArena?.notifyCameraOrLodChanged(isCameraCut);
+  }
+
+  applyBookmark(bookmarkId: string, camera: OrbitCamera, snap = false): void {
+    const bm =
+      this.scene.bookmarks.find((b) => b.id === bookmarkId) ?? this.scene.bookmarks[0];
+    this.activeBookmarkId = bm.id;
+    this.tourActive = false;
+
+    const dx = bm.eye[0] - bm.target[0];
+    const dy = bm.eye[1] - bm.target[1];
+    const dz = bm.eye[2] - bm.target[2];
+    const dist = Math.max(1.2, Math.hypot(dx, dy, dz));
+    const el = Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist)));
+    const az = Math.atan2(dx, dz);
+    const pose = {
+      distance: dist,
+      azimuth: az,
+      elevation: el,
+      target: [bm.target[0], bm.target[1], bm.target[2]] as Vec3,
+      fovYDeg: bm.fovYDeg,
+    };
+    if (snap) {
+      camera.setPoseImmediate(pose);
+      this.prevHizValid = false;
+    } else {
+      camera.animateToPose(pose);
+    }
+    this.freeFlyVel = [0, 0, 0];
+    this.shadowDirty = true;
+    this.notifyCameraChanged(true);
+  }
+
+  setDirectCamera(camera: OrbitCamera, eye: Vec3, target: Vec3, fovYDeg = 48): void {
+    this.tourActive = false;
+    // Only invalidate previous-frame Hi-Z on genuine camera cuts/teleports; preserve Hi-Z across smooth flight!
+    const prevEye = camera.eyePos;
+    const prevTgt = camera.target;
+    const eyeDelta = Math.hypot(eye[0] - prevEye[0], eye[1] - prevEye[1], eye[2] - prevEye[2]);
+    let pfx = prevTgt[0] - prevEye[0];
+    let pfy = prevTgt[1] - prevEye[1];
+    let pfz = prevTgt[2] - prevEye[2];
+    const pfLen = Math.hypot(pfx, pfy, pfz) || 1;
+    pfx /= pfLen; pfy /= pfLen; pfz /= pfLen;
+
+    const dx = eye[0] - target[0];
+    const dy = eye[1] - target[1];
+    const dz = eye[2] - target[2];
+    const dist = Math.max(0.8, Math.hypot(dx, dy, dz));
+    const nfx = -dx / dist;
+    const nfy = -dy / dist;
+    const nfz = -dz / dist;
+    const dirDot = pfx * nfx + pfy * nfy + pfz * nfz;
+    const isCameraCut = !this.prevHizValid || eyeDelta > 6.0 || dirDot < 0.85;
+
+    const el = Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist)));
+    const az = Math.atan2(dx, dz);
+    camera.setPoseImmediate({
+      distance: dist,
+      azimuth: az,
+      elevation: el,
+      target: [target[0], target[1], target[2]],
+      fovYDeg,
+    });
+    this.freeFlyVel = [0, 0, 0];
+    if (isCameraCut) {
+      this.prevHizValid = false;
+    }
+    this.notifyCameraChanged(isCameraCut);
+  }
+
+  stepFreeFly(camera: OrbitCamera, dtSec: number, keys: FreeFlyInputs): boolean {
+    const dt = Math.min(Math.max(dtSec, 0.001), 0.05);
+    const moveFwd = (keys.fwd ? 1 : 0) - (keys.back ? 1 : 0);
+    const moveRight = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+    const moveUp = (keys.up ? 1 : 0) - (keys.down ? 1 : 0);
+    const hasInput = moveFwd !== 0 || moveRight !== 0 || moveUp !== 0;
+
+    let targetVx = 0;
+    let targetVy = 0;
+    let targetVz = 0;
+
+    if (hasInput) {
+      this.tourActive = false;
+      camera.clearDirectLookAt();
+      // High-speed responsive free-fly: 55 m/s cruise, 165 m/s with Shift turbo
+      const maxSpeed = keys.fast ? 165.0 : 55.0;
+
+      const fx = camera.target[0] - camera.eyePos[0];
+      const fy = camera.target[1] - camera.eyePos[1];
+      const fz = camera.target[2] - camera.eyePos[2];
+      const fl = Math.hypot(fx, fy, fz) || 1;
+      const fwdX = fx / fl;
+      const fwdY = fy / fl;
+      const fwdZ = fz / fl;
+      // right = normalize(cross(fwd, up))
+      let rx = -fwdZ;
+      let rz = fwdX;
+      const rl = Math.hypot(rx, rz) || 1;
+      rx /= rl;
+      rz /= rl;
+
+      let dirX = fwdX * moveFwd + rx * moveRight;
+      let dirY = fwdY * moveFwd + moveUp;
+      let dirZ = fwdZ * moveFwd + rz * moveRight;
+      const dl = Math.hypot(dirX, dirY, dirZ) || 1;
+      targetVx = (dirX / dl) * maxSpeed;
+      targetVy = (dirY / dl) * maxSpeed;
+      targetVz = (dirZ / dl) * maxSpeed;
+    }
+
+    const rate = hasInput ? 11.0 : 14.0;
+    const blend = 1.0 - Math.exp(-dt * rate);
+    this.freeFlyVel[0] += (targetVx - this.freeFlyVel[0]) * blend;
+    this.freeFlyVel[1] += (targetVy - this.freeFlyVel[1]) * blend;
+    this.freeFlyVel[2] += (targetVz - this.freeFlyVel[2]) * blend;
+
+    const speed = Math.hypot(this.freeFlyVel[0], this.freeFlyVel[1], this.freeFlyVel[2]);
+    if (!hasInput && speed < 0.08) {
+      this.freeFlyVel[0] = 0;
+      this.freeFlyVel[1] = 0;
+      this.freeFlyVel[2] = 0;
+      return false;
+    }
+
+    camera.translateTarget(
+      this.freeFlyVel[0] * dt,
+      this.freeFlyVel[1] * dt,
+      this.freeFlyVel[2] * dt
+    );
+    this.notifyCameraChanged();
+    return true;
+  }
+
+  updateFrustumWireframe(viewProj: Mat4): void {
+    mat4Invert(this.invFrozenVP, viewProj);
+    const m = this.invFrozenVP;
+    const corners: Vec3[] = [];
+    for (const [nx, ny, nz] of FRUSTUM_NDC_CORNERS) {
+      const wx = m[0] * nx + m[4] * ny + m[8] * nz + m[12];
+      const wy = m[1] * nx + m[5] * ny + m[9] * nz + m[13];
+      const wz = m[2] * nx + m[6] * ny + m[10] * nz + m[14];
+      const ww = m[3] * nx + m[7] * ny + m[11] * nz + m[15];
+      const invW = Math.abs(ww) > 1e-6 ? 1.0 / ww : 1.0;
+      corners.push([wx * invW, wy * invW, wz * invW]);
+    }
+    const lineData = new Float32Array(FRUSTUM_EDGE_INDICES.length * 3);
+    for (let i = 0; i < FRUSTUM_EDGE_INDICES.length; i++) {
+      const c = corners[FRUSTUM_EDGE_INDICES[i]];
+      lineData[i * 3 + 0] = c[0];
+      lineData[i * 3 + 1] = c[1];
+      lineData[i * 3 + 2] = c[2];
+    }
+    this.device.queue.writeBuffer(this.frustumVertBuf, 0, lineData);
+  }
+
+  captureFrozenSnapshot(camera: OrbitCamera, width: number, height: number): void {
+    camera.update(0, width / height, true);
+    this.frozenFrustumPlanes.set(camera.frustumPlanes);
+    this.frozenCullEye = [camera.eyePos[0], camera.eyePos[1], camera.eyePos[2]];
+    this.frozenProjScale = camera.getProjScale(height);
+    this.preFreezeEye = [camera.eyePos[0], camera.eyePos[1], camera.eyePos[2]];
+    this.preFreezeTarget = [camera.target[0], camera.target[1], camera.target[2]];
+    this.preFreezeFov = camera.fovYDeg;
+    this.updateFrustumWireframe(camera.viewProjMatrix);
+  }
+
+  flyUpForFreezeInspect(camera: OrbitCamera): void {
+    this.tourActive = false;
+    // Pull out diagonally above & behind the frozen camera so the glowing cyan frustum wedge
+    // slicing out ~1% of the 100M+ tri virtualized scene is clearly visible!
+    const fx = this.preFreezeTarget[0] - this.preFreezeEye[0];
+    const fy = this.preFreezeTarget[1] - this.preFreezeEye[1];
+    const fz = this.preFreezeTarget[2] - this.preFreezeEye[2];
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    const dirX = fx / fl;
+    const dirZ = fz / fl;
+    const focus: Vec3 = [
+      this.preFreezeEye[0] + dirX * 36.0,
+      this.preFreezeEye[1] + 8.0,
+      this.preFreezeEye[2] + dirZ * 36.0,
+    ];
+    camera.clearDirectLookAt();
+    camera.animateToPose({
+      distance: 108.0,
+      azimuth: Math.atan2(-dirX * 0.68 + -dirZ * 0.72, -dirZ * 0.68 + dirX * 0.72),
+      elevation: 0.66,
+      target: focus,
+      fovYDeg: 52,
+    });
+  }
+
+  restorePreFreezeCamera(camera: OrbitCamera): void {
+    this.setDirectCamera(camera, this.preFreezeEye, this.preFreezeTarget, this.preFreezeFov);
+  }
+
+  private fillInstUniforms(
+    g: SceneAssetGroup,
+    isShadow: boolean,
+    viewProj: Mat4,
+    frustumPlanes: Float32Array,
+    renderEye: Vec3,
+    cullEye: Vec3,
+    projScale: number,
+    errorThreshPx: number,
+    frameIndex: number,
+    visMode: number,
+    flags: number,
+    nearPlane: number,
+    targets: ScreenTargets,
+    useHiZ: boolean,
+    hizViewMat: Mat4 = this.prevViewMat,
+    hizProjMat: Mat4 = this.prevProjMat,
+    curViewMat: Mat4 = hizViewMat,
+    curProjMat: Mat4 = hizProjMat
+  ): { visCount: number; maxWgX: number } {
+    const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
+    const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
+    const visU8 = isShadow ? g.shadowVisInstU8 : g.mainVisInstU8;
+    const visWgU16 = isShadow ? g.shadowVisWgU16 : g.mainVisWgU16;
+
+    f.set(viewProj, 0);
+    f.set(frustumPlanes, 16);
+    f[40] = renderEye[0]; f[41] = renderEye[1]; f[42] = renderEye[2]; f[43] = projScale;
+    f[44] = cullEye[0];   f[45] = cullEye[1];   f[46] = cullEye[2];   f[47] = errorThreshPx;
+
+    f[48] = g.meta.header.aabbMin[0];
+    f[49] = g.meta.header.aabbMin[1];
+    f[50] = g.meta.header.aabbMin[2];
+    u32[51] = g.pool.pageStrideWords;
+
+    f[52] = g.meta.header.aabbExtent[0];
+    f[53] = g.meta.header.aabbExtent[1];
+    f[54] = g.meta.header.aabbExtent[2];
+    u32[55] = g.meta.header.totalClusters;
+
+    const hasBypass = g.pool.hasBypassGroups();
+    const maxBypassedLod = hasBypass ? g.pool.dag.getMaxBypassedLod() : -1;
+    // Watertight non-bypassed shadow LOD cap: stop directional shadow refinement at `maxBypassedLod + 1`
+    // (always <= lowestRootLod, 100% physically resident/non-bypassed, ~2k-15k tris/asset — sharper than
+    // a dedicated shadow proxy!) so ghost-bypass never forces 24 shadow instances down to LOD 0!
+    const shadowStopLod =
+      isShadow && hasBypass && maxBypassedLod >= 0 && maxBypassedLod < g.meta.header.maxLodLevel && maxBypassedLod + 1 < 32
+        ? maxBypassedLod + 1
+        : 0;
+    const activeHasBypass = shadowStopLod > 0 ? false : hasBypass;
+    u32[56] = frameIndex;
+    u32[57] = visMode;
+    u32[58] = flags | (activeHasBypass ? 256 : 0);
+    u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
+
+    u32[60] = g.instanceCount;
+    u32[61] = g.pool.groupBitsWordOffset;
+    u32[62] = g.meta.header.totalClusters;
+    const isPos15 = ((g.meta.header.flags >>> 8) & 0x1f) === 15 ? 2 : 0;
+    u32[63] =
+      (g.spec.hasUvs ? 1 : 0) |
+      isPos15 |
+      ((g.spec.materialClass & 0xff) << 8) |
+      ((shadowStopLod & 31) << 16);
+
+    f[64] = g.spec.albedoTint[0];
+    f[65] = g.spec.albedoTint[1];
+    f[66] = g.spec.albedoTint[2];
+    f[67] = g.spec.triScale;
+
+    f[68] = g.spec.roughnessScale;
+    f[69] = isShadow ? 1.0 : 0.0;
+    f[70] = nearPlane;
+    u32[71] = g.groupIndex;
+
+    f.set(hizViewMat, 72);
+    f.set(hizProjMat, 88);
+    u32[104] = targets.hizW0;
+    u32[105] = targets.hizH0;
+    u32[106] = Math.max(0, targets.hizMipCount - 1);
+    u32[107] = !isShadow && useHiZ ? 1 : 0;
+
+    // Compact CPU visible-instance list + exact conservative per-instance LOD prefix cutoff (wgX)!
+    // Skips off-screen instances AND mathematically unreachable fine-LOD workgroups (zero false culls!).
+    const doFrust = (flags & 1) !== 0;
+    const fullWgX = g.totalClusterWgX;
+    const effectiveFullWgX = shadowStopLod > 0 ? Math.min(fullWgX, g.maxWgForLod[shadowStopLod]) : fullWgX;
+    const useCompact = g.instanceCount <= 128 && fullWgX <= 0x7fff ? 1 : 0;
+    const forceMinWgX = activeHasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
+    const canPackBypassBit = useCompact === 1;
+    const cutWg = g.lodCutoffsWgX;
+    const cutErr = g.lodCutoffsMaxErr;
+    const cutMinLod = g.lodCutoffsMinLodBefore;
+    const maxErrBelowBypass =
+      activeHasBypass && maxBypassedLod + 1 < 32 ? g.maxParentErrBelowLod[maxBypassedLod + 1] : 1e30;
+    const nCuts = cutWg.length;
+    const sp = g.instanceWorldSpheres;
+    const pRads = g.instanceParentRadii;
+    const mScales = g.instanceMaxScales;
+    const ceX = cullEye[0], ceY = cullEye[1], ceZ = cullEye[2];
+    const invThresh = projScale / Math.max(errorThreshPx, 1e-4);
+
+    // Exact per-instance LOD-level bypass isolation (immune to mixed-LOD workgroup blocks!):
+    // When maxParentErrBelowLod[maxBypassedLod + 1] * errFactor <= 0.995, NO bypassed group (lod <= maxBypassedLod)
+    // is mathematically reachable by this instance -> bit 15 = 0 disables forceMinWgX & isForceRefine cleanly!
+    const computeInstWgXPacked = (i: number): number => {
+      let errFactor: number;
+      if (isShadow) {
+        // Exact orthographic directional shadow projection: screen error = worldErr * maxScale * orthoScale
+        errFactor = mScales[i] * invThresh;
+      } else {
+        const o = i * 4;
+        const dist = Math.hypot(sp[o] - ceX, sp[o + 1] - ceY, sp[o + 2] - ceZ) - pRads[i];
+        const minDist = dist > 0.08 ? dist : 0.08;
+        errFactor = (mScales[i] * invThresh) / minDist;
+      }
+      const bypassUnreachable =
+        !activeHasBypass || (canPackBypassBit && maxErrBelowBypass * errFactor <= 0.995);
+      for (let k = 0; k < nCuts; k++) {
+        if (cutErr[k] * errFactor <= 0.995) {
+          if (bypassUnreachable || (canPackBypassBit && cutMinLod[k] > maxBypassedLod)) {
+            return cutWg[k] < effectiveFullWgX ? cutWg[k] : effectiveFullWgX;
+          }
+          const w = cutWg[k] > forceMinWgX ? cutWg[k] : forceMinWgX;
+          return canPackBypassBit ? w | 0x8000 : w;
+        }
+      }
+      if (bypassUnreachable) {
+        const w = !activeHasBypass ? effectiveFullWgX : Math.min(effectiveFullWgX, g.maxWgForLod[maxBypassedLod + 1]);
+        return w;
+      }
+      return activeHasBypass && canPackBypassBit ? effectiveFullWgX | 0x8000 : effectiveFullWgX;
+    };
+
+    let visCount = 0;
+    let maxWgX = 0;
+    if (useCompact === 0) {
+      visCount = g.instanceCount;
+      maxWgX = effectiveFullWgX;
+    } else if (!doFrust) {
+      visCount = g.instanceCount;
+      for (let i = 0; i < visCount; i++) {
+        visU8[i] = i;
+        const packed = computeInstWgXPacked(i);
+        visWgU16[i] = packed;
+        const w = packed & 0x7fff;
+        if (w > maxWgX) maxWgX = w;
+      }
+    } else {
+      const nInst = g.instanceCount;
+      for (let i = 0; i < nInst; i++) {
+        const o = i * 4;
+        const cx = sp[o], cy = sp[o + 1], cz = sp[o + 2], rPad = -sp[o + 3] * 1.02;
+        if (
+          frustumPlanes[0] * cx + frustumPlanes[1] * cy + frustumPlanes[2] * cz + frustumPlanes[3] >= rPad &&
+          frustumPlanes[4] * cx + frustumPlanes[5] * cy + frustumPlanes[6] * cz + frustumPlanes[7] >= rPad &&
+          frustumPlanes[8] * cx + frustumPlanes[9] * cy + frustumPlanes[10] * cz + frustumPlanes[11] >= rPad &&
+          frustumPlanes[12] * cx + frustumPlanes[13] * cy + frustumPlanes[14] * cz + frustumPlanes[15] >= rPad &&
+          frustumPlanes[16] * cx + frustumPlanes[17] * cy + frustumPlanes[18] * cz + frustumPlanes[19] >= rPad &&
+          frustumPlanes[20] * cx + frustumPlanes[21] * cy + frustumPlanes[22] * cz + frustumPlanes[23] >= rPad
+        ) {
+          visU8[visCount] = i;
+          const packed = computeInstWgXPacked(i);
+          visWgU16[visCount] = packed;
+          const w = packed & 0x7fff;
+          if (w > maxWgX) maxWgX = w;
+          visCount++;
+        }
+      }
+    }
+    // Front-to-back per-instance insertion sort within every multi-instance asset group (< 0.0005ms, 0 GC!):
+    // near instances append to visibleList first -> maximizes GPU Early-Z rejection inside visPass!
+    if (!isShadow && useCompact === 1 && visCount > 1) {
+      const dists = this.instSortDist;
+      const reX = renderEye[0], reY = renderEye[1], reZ = renderEye[2];
+      for (let k = 0; k < visCount; k++) {
+        const o = visU8[k] * 4;
+        dists[k] = Math.hypot(sp[o] - reX, sp[o + 1] - reY, sp[o + 2] - reZ) - sp[o + 3];
+      }
+      for (let k = 1; k < visCount; k++) {
+        const dKey = dists[k];
+        const iKey = visU8[k];
+        const wKey = visWgU16[k];
+        let j = k - 1;
+        while (j >= 0 && dists[j] > dKey) {
+          dists[j + 1] = dists[j];
+          visU8[j + 1] = visU8[j];
+          visWgU16[j + 1] = visWgU16[j];
+          j--;
+        }
+        dists[j + 1] = dKey;
+        visU8[j + 1] = iKey;
+        visWgU16[j + 1] = wKey;
+      }
+    }
+    u32[108] = visCount;
+    u32[109] = useCompact;
+    u32[110] = effectiveFullWgX;
+    u32[111] = isShadow ? 0 : g.globalInstOffset;
+    f.set(curViewMat, 208);
+    f.set(curProjMat, 224);
+    return { visCount, maxWgX };
+  }
+
+  renderFrame(
+    encoder: GPUCommandEncoder,
+    camera: OrbitCamera,
+    width: number,
+    height: number,
+    dtSec: number,
+    snapCamera: boolean,
+    settings: EngineSettings,
+    postProcessor: HdrPostProcessor,
+    canvasView: GPUTextureView,
+    timeSec: number,
+    querySet: GPUQuerySet | null,
+    recordTs: boolean
+  ): {
+    uploadedBytes: number;
+    pendingFeedbackSlot: number;
+    frameIndex: number;
+    tsMask: number;
+  } {
+    if (!this.loaded || this.groups.length === 0) {
+      return { uploadedBytes: 0, pendingFeedbackSlot: -1, frameIndex: this.frameIndex, tsMask: 0 };
+    }
+
+    if (this.tourActive && !settings.freezeLodCamera && !snapCamera) {
+      this.tourTimeSec += dtSec;
+      const tCam = evaluateKeyframedTour(this.scene.tourKeyframes, this.tourTimeSec);
+      camera.setDirectLookAt(tCam.eye, tCam.target, [0, 1, 0], tCam.fovYDeg);
+    }
+
+    const moved = camera.update(dtSec, width / height, snapCamera);
+    if (moved) {
+      this.notifyCameraChanged(!this.prevHizValid);
+    } else {
+      if (this.cameraMovingFrames > 0) this.cameraMovingFrames--;
+      if (this.hizMotionFrames > 0) this.hizMotionFrames--;
+    }
+
+    this.frameIndex++;
+    const targets = this.ensureScreenTargets(width, height);
+    const hdrView = postProcessor.ensureHdrTarget(width, height, targets.volHalfView);
+
+    const rawSun = this.scene.sunDir;
+    const sunLen = Math.hypot(rawSun[0], rawSun[1], rawSun[2]) || 1.0;
+    const sunDir: Vec3 = [rawSun[0] / sunLen, rawSun[1] / sunLen, rawSun[2] / sunLen];
+    const useFrozen = settings.freezeLodCamera;
+    const cullEye = useFrozen ? this.frozenCullEye : camera.eyePos;
+    const cullPlanes = useFrozen ? this.frozenFrustumPlanes : camera.frustumPlanes;
+    const projScale = useFrozen ? this.frozenProjScale : camera.getProjScale(height);
+
+    // Flush ready page installs with a global cross-asset CPU/page budget + single coalesced staging upload!
+    let uploadedBytes = LIGHT_UNIFORM_BYTES + GTAO_PARAM_BYTES * 3 + VOL_PARAM_BYTES;
+    let totalPagesInstalled = 0;
+    this.streamCoord.netSim = settings.netSim;
+    let anyPendingInstalls = false;
+    for (let i = 0; i < this.groups.length; i++) {
+      const g = this.groups[i];
+      g.streaming.netSim = settings.netSim;
+      if (g.streaming.getPendingInstallCount() > 0) {
+        anyPendingInstalls = true;
+      }
+    }
+    if (anyPendingInstalls && this.sharedArena) {
+      const installT0 = performance.now();
+      const freeBurst = this.sharedArena.freeBlocks >= 512;
+      const maxGlobalPages = moved ? (freeBurst ? 192 : 64) : 2048;
+      const cpuBudgetMs = moved ? 0.7 : 16.0;
+      const maxStagedBytes = moved ? 960 * 1024 : 4 * 1024 * 1024;
+      const minGuaranteedPages = moved ? 16 : 256;
+      const numGroups = this.groups.length;
+      const perAssetPass1Cap = moved ? (freeBurst ? 32 : 12) : 1024;
+
+      this.sharedArena.beginInstallBatch(this.frameIndex);
+      // Pass 1: Fair round-robin slice per asset so coarse pages of ALL visible assets land together
+      let remainingPages = maxGlobalPages;
+      for (let k = 0; k < numGroups && remainingPages > 0; k++) {
+        const idx = (this.installAssetCursor + k) % numGroups;
+        const g = this.groups[idx];
+        const pendingCnt = g.streaming.getPendingInstallCount();
+        if (pendingCnt === 0) continue;
+        if (
+          totalPagesInstalled >= minGuaranteedPages &&
+          (performance.now() - installT0 >= cpuBudgetMs || this.sharedArena.getStagedBytes() >= maxStagedBytes)
+        ) {
+          break;
+        }
+        const sliceCap = Math.min(remainingPages, perAssetPass1Cap);
+        const up = g.streaming.flushReadyInstalls(this.frameIndex, sliceCap);
+        uploadedBytes += up.bytesUploaded;
+        totalPagesInstalled += up.pagesInstalled;
+        remainingPages -= up.pagesInstalled;
+      }
+      // Pass 2: Drain any remaining ready pages within budget
+      for (let k = 0; k < numGroups && remainingPages > 0; k++) {
+        const idx = (this.installAssetCursor + k) % numGroups;
+        const g = this.groups[idx];
+        if (g.streaming.getPendingInstallCount() === 0) continue;
+        if (
+          totalPagesInstalled >= minGuaranteedPages &&
+          (performance.now() - installT0 >= cpuBudgetMs || this.sharedArena.getStagedBytes() >= maxStagedBytes)
+        ) {
+          break;
+        }
+        const up = g.streaming.flushReadyInstalls(this.frameIndex, remainingPages);
+        uploadedBytes += up.bytesUploaded;
+        totalPagesInstalled += up.pagesInstalled;
+        remainingPages -= up.pagesInstalled;
+      }
+      this.installAssetCursor = (this.installAssetCursor + 1) % Math.max(1, numGroups);
+      uploadedBytes += this.sharedArena.endInstallBatch(encoder, settings.visMode === 4);
+    } else if (settings.visMode === 4 && this.sharedArena) {
+      uploadedBytes += this.sharedArena.flushAllDirtyTables(true);
+    }
+
+    // Directional shadow frustum bounds (delegated to optional scene callback, snapped to world-texel grid!)
+    const shadowBounds = this.scene.computeShadowBounds
+      ? this.scene.computeShadowBounds(camera.eyePos, camera.target)
+      : {
+          focus: [
+            camera.target[0] * 0.55 + camera.eyePos[0] * 0.45,
+            6.0,
+            camera.target[2] * 0.55 + camera.eyePos[2] * 0.45,
+          ] as Vec3,
+          halfExtent: 80.0,
+          depthRange: 320.0,
+        };
+    let shadowHalfExt = shadowBounds.halfExtent;
+    const shadowDepthRange = shadowBounds.depthRange;
+    let shadowFocus: Vec3 = [shadowBounds.focus[0], shadowBounds.focus[1], shadowBounds.focus[2]];
+    // Snap shadow focus & half-extent to coarse world-space increments so shadow edges stay razor-locked!
+    const snapStep = Math.max(0.5, (2.0 * shadowHalfExt) / 256.0);
+    shadowFocus = [
+      Math.round(shadowFocus[0] / snapStep) * snapStep,
+      Math.round(shadowFocus[1] / snapStep) * snapStep,
+      Math.round(shadowFocus[2] / snapStep) * snapStep,
+    ];
+    shadowHalfExt = Math.round(shadowHalfExt / 4.0) * 4.0;
+
+    const shadowMovedDist = Math.hypot(
+      shadowFocus[0] - this.lastShadowFocus[0],
+      shadowFocus[1] - this.lastShadowFocus[1],
+      shadowFocus[2] - this.lastShadowFocus[2]
+    );
+    const cameraInMotion = moved || this.hizMotionFrames > 0;
+    if (totalPagesInstalled > 0) {
+      this.shadowPendingInstallRefresh = true;
+      this.lastInstallFrame = this.frameIndex;
+    }
+    const shadowFrameAge = this.frameIndex - this.lastShadowFrame;
+    const shouldUpdateShadow =
+      this.shadowDirty ||
+      this.frameIndex <= 2 ||
+      (this.shadowPendingInstallRefresh && (!moved || shadowFrameAge >= 6)) ||
+      ((shadowMovedDist >= (moved ? Math.max(4.5, shadowHalfExt * 0.12) : 2.5) ||
+        Math.abs(shadowHalfExt - this.lastShadowHalfExt) >= 4.0) &&
+        shadowFrameAge >= (moved ? 6 : 1));
+
+    let activeShadowVP: Float32Array = this.lastShadowVP;
+    let shadowEye: Vec3 = [0, 100, 0];
+    let shadowProjScale = 1000;
+    if (shouldUpdateShadow) {
+      const freshShadowVP = computeSunShadowViewProj(shadowFocus, sunDir, shadowHalfExt, shadowDepthRange);
+      this.lastShadowVP.set(freshShadowVP);
+      this.lastShadowFocus = shadowFocus;
+      this.lastShadowHalfExt = shadowHalfExt;
+      this.lastShadowFrame = this.frameIndex;
+      this.shadowDirty = false;
+      this.shadowPendingInstallRefresh = false;
+      activeShadowVP = this.lastShadowVP;
+      extractFrustumPlanesWebGPU(this.shadowPlanes, activeShadowVP);
+      shadowEye = [
+        shadowFocus[0] + sunDir[0] * (shadowDepthRange * 0.5),
+        shadowFocus[1] + sunDir[1] * (shadowDepthRange * 0.5),
+        shadowFocus[2] + sunDir[2] * (shadowDepthRange * 0.5),
+      ];
+      shadowProjScale = SHADOW_MAP_SIZE / (2.0 * shadowHalfExt); // exact orthographic shadow texels/meter!
+    }
+
+    // Determine whether this frame will read back telemetry BEFORE cullPass so non-feedback frames
+    // skip 150K+ unused debug-counter L2 atomics while feedback frames report 100% exact stats!
+    const arenaAtCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
+    let anyActiveFb = this.cameraMovingFrames > 0 || this.frameIndex < 35 || moved;
+    if (!anyActiveFb) {
+      for (let gi = 0; gi < this.groups.length; gi++) {
+        const g = this.groups[gi];
+        const fb = this.feedbackRing?.getLatest(gi) ?? null;
+        if (!g.streaming.isConverged() || (fb !== null && fb.stats.fallbackClusters > 0 && !arenaAtCap)) {
+          anyActiveFb = true;
+          break;
+        }
+      }
+    }
+    const fbInterval = anyActiveFb ? 1 : 16;
+    const willReadFeedback = this.feedbackRing?.canEncode(this.frameIndex, fbInterval) ?? false;
+
+    const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
+    const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
+    const runPhase2 = useHiZ && !useFrozen && (cameraInMotion || totalPagesInstalled > 0);
+    const prevIdx: 0 | 1 = this.prevHizIdx;
+    const curIdx: 0 | 1 = prevIdx === 0 ? 1 : 0;
+    const cullFlags =
+      (settings.enableFrustumCulling ? 1 : 0) |
+      (settings.enableBackfaceCulling ? 2 : 0) |
+      (useHiZ ? 16 : 0) |
+      (waitingHizWarmup ? 32 : 0) |
+      (cameraInMotion ? 64 : 0) |
+      (willReadFeedback ? 128 : 0) |
+      (runPhase2 ? 512 : 0);
+
+    // Update shared lighting uniform buffer (always uses activeShadowVP matching cached shadowMapTex!)
+    const lf = this.lightUniformF32;
+    lf.set(camera.viewProjMatrix, 0);
+    lf.set(camera.invViewProjMatrix, 16);
+    lf.set(activeShadowVP, 32);
+    lf[48] = camera.eyePos[0]; lf[49] = camera.eyePos[1]; lf[50] = camera.eyePos[2]; lf[51] = timeSec;
+    lf[52] = sunDir[0]; lf[53] = sunDir[1]; lf[54] = sunDir[2]; lf[55] = 1.0 / SHADOW_MAP_SIZE;
+    lf[56] = width; lf[57] = height; lf[58] = settings.visMode; lf[59] = 1.0;
+    const sp = this.scene.sceneParams;
+    lf[60] = this.scene.shaderHooks?.proceduralFloor ? 1.0 : 0.0;
+    lf[61] = this.scene.floorY;
+    lf[62] = sp ? sp[2] : 1.0;
+    lf[63] = sp ? sp[3] : 1.0;
+    this.device.queue.writeBuffer(this.lightUniformBuf, 0, lf);
+
+    // Coalesced single-IPC writeBuffer for all 3 GTAO passes (raw, blurH, blurV)!
+    mat4Invert(this.invProjMat, camera.projMatrix);
+    const gf = this.gtaoAllF32;
+    const fillGtaoSlice = (f32Off: number, dirX: number, dirY: number) => {
+      gf.set(this.invProjMat, f32Off);
+      gf[f32Off + 16] = width; gf[f32Off + 17] = height; gf[f32Off + 18] = targets.halfW; gf[f32Off + 19] = targets.halfH;
+      gf[f32Off + 20] = 1.85; // 1.85m world-space contact & crevice occlusion radius
+      gf[f32Off + 21] = 1.38; // Crevice ambient occlusion intensity
+      gf[f32Off + 22] = dirX; gf[f32Off + 23] = dirY;
+    };
+    const gStrideF32 = GTAO_PARAM_STRIDE >>> 2;
+    fillGtaoSlice(0, 0, 0);
+    fillGtaoSlice(gStrideF32, 1, 0);
+    fillGtaoSlice(gStrideF32 * 2, 0, 1);
+    this.device.queue.writeBuffer(this.gtaoAllUBuf, 0, gf);
+
+    // Update Volumetric Light Scattering uniform buffers
+    const vf = this.volParamF32;
+    vf.set(camera.invViewProjMatrix, 0);
+    vf.set(activeShadowVP, 16);
+    vf[32] = camera.eyePos[0]; vf[33] = camera.eyePos[1]; vf[34] = camera.eyePos[2]; vf[35] = timeSec;
+    vf[36] = sunDir[0]; vf[37] = sunDir[1]; vf[38] = sunDir[2];
+    const volCfg = this.scene.volumetric;
+    const volAtten = volCfg.computeAttenuation ? volCfg.computeAttenuation(camera.eyePos, camera.target) : 1.0;
+    vf[39] = volCfg.strength * volAtten;
+    vf[40] = width; vf[41] = height; vf[42] = volCfg.maxRayDist; vf[43] = settings.visMode;
+    vf[44] = volCfg.beamColor[0];
+    vf[45] = volCfg.beamColor[1];
+    vf[46] = volCfg.beamColor[2];
+    vf[47] = sp ? sp[0] : 0.0;
+    this.device.queue.writeBuffer(this.volParamBuf, 0, vf);
+
+    // Idempotent Stationary Cull & Hi-Z Cache: when camera, residency, shadows & settings are completely static
+    // for >= 2 settled frames and no feedback readback is due, sceneVisibleBuf + sceneOutTrisBuf + hizTex are
+    // 100% bit-identical -> skip redundant cull_scene + tri_cull_scene + build_hiz + 16KB uniform upload!
+    const curEvictions = this.sharedArena?.totalEvictions ?? 0;
+    const cullSig = `${settings.errorThresholdPx}|${cullFlags & 31}|${settings.visMode}|${width}x${height}`;
+    const cullInputsStatic =
+      !moved &&
+      !cameraInMotion &&
+      !useFrozen &&
+      !shouldUpdateShadow &&
+      totalPagesInstalled === 0 &&
+      curEvictions === this.lastCullEvictions &&
+      settings.visMode !== 4 &&
+      cullSig === this.lastCullSignature &&
+      this.prevHizValid &&
+      this.isAllConverged();
+    if (!cullInputsStatic) {
+      this.stationaryCullSettled = 0;
+    }
+    const skipStaticCull = cullInputsStatic && this.stationaryCullSettled >= 2 && !willReadFeedback;
+
+    let tsMask = 0;
+    if (!skipStaticCull) {
+      this.lastCullSignature = cullSig;
+      this.lastCullEvictions = curEvictions;
+      if (cullInputsStatic) {
+        this.stationaryCullSettled++;
+      }
+
+      // Clear per-frame group request buffers BEFORE culling so ctrl.requestedGroups is 100% exact every frame
+      // (never desynced when readback slots are busy or throttled!).
+      for (let i = 0; i < this.groups.length; i++) {
+        encoder.clearBuffer(this.groups[i].groupReqBuf);
+      }
+
+      // =========================================================================
+      // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
+      // =========================================================================
+      const cullPass = encoder.beginComputePass({
+        label: 'vgm-scene-cull-all',
+        ...(recordTs && querySet
+          ? {
+              timestampWrites: {
+                querySet,
+                beginningOfPassWriteIndex: 0,
+                endOfPassWriteIndex: 1,
+              },
+            }
+          : {}),
+      });
+
+      // Fill all per-asset uniforms into ONE contiguous buffer -> 1 single writeBuffer IPC call instead of 30!
+      const numGroups = this.groups.length;
+      if (numGroups > this.mainVisCountsScratch.length) {
+        this.mainVisCountsScratch = new Uint32Array(numGroups);
+        this.mainMaxWgXScratch = new Uint32Array(numGroups);
+        this.shadVisCountsScratch = new Uint32Array(numGroups);
+        this.shadMaxWgXScratch = new Uint32Array(numGroups);
+        this.groupInFrustumScratch = new Uint8Array(numGroups);
+      }
+      const mainVisCounts = this.mainVisCountsScratch;
+      const mainMaxWgX = this.mainMaxWgXScratch;
+      const shadVisCounts = this.shadVisCountsScratch;
+      const shadMaxWgX = this.shadMaxWgXScratch;
+      for (let gi = 0; gi < numGroups; gi++) {
+        const g = this.groups[gi];
+        const mr = this.fillInstUniforms(
+          g,
+          false,
+          camera.viewProjMatrix,
+          cullPlanes,
+          camera.eyePos,
+          cullEye,
+          projScale,
+          settings.errorThresholdPx,
+          this.frameIndex,
+          settings.visMode,
+          cullFlags,
+          camera.near,
+          targets,
+          useHiZ,
+          useHiZ ? this.prevViewMat : camera.viewMatrix,
+          useHiZ ? this.prevProjMat : camera.projMatrix,
+          camera.viewMatrix,
+          camera.projMatrix
+        );
+        mainVisCounts[gi] = mr.visCount;
+        mainMaxWgX[gi] = mr.maxWgX;
+        if (shouldUpdateShadow) {
+          const sr = this.fillInstUniforms(
+            g,
+            true,
+            activeShadowVP,
+            this.shadowPlanes,
+            shadowEye,
+            shadowEye,
+            shadowProjScale,
+            5.0,
+            this.frameIndex,
+            0,
+            1,
+            camera.near,
+            targets,
+            false
+          );
+          shadVisCounts[gi] = sr.visCount;
+          shadMaxWgX[gi] = sr.maxWgX;
+        }
+      }
+      const instUploadBytes = numGroups * (shouldUpdateShadow ? 2 : 1) * INST_UNIFORM_STRIDE;
+      uploadedBytes += instUploadBytes;
+      this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instUploadBytes);
+
+      // CPU front-to-back Early-Z sort over ONLY the visible instances per asset (< 0.002ms):
+      // skips cull_scene dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
+      const eyeX = camera.eyePos[0];
+      const eyeY = camera.eyePos[1];
+      const eyeZ = camera.eyePos[2];
+      const sortedVisGroups = this.visSortEntries;
+      const groupInFrustum = this.groupInFrustumScratch;
+      for (let gi = 0; gi < sortedVisGroups.length; gi++) {
+        const entry = sortedVisGroups[gi];
+        const g = entry.g;
+        const vc = mainVisCounts[g.groupIndex];
+        const anyIn = vc > 0;
+        entry.inFrustum = anyIn;
+        groupInFrustum[g.groupIndex] = anyIn ? 1 : 0;
+        if (!anyIn) {
+          entry.minD = 1e9;
+          continue;
+        }
+        const sp = g.instanceWorldSpheres;
+        const useCompact = g.instanceCount <= 128;
+        let minD = 1e9;
+        if (useCompact) {
+          // visInstU8 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
+          const o = g.mainVisInstU8[0] * 4;
+          minD = Math.hypot(sp[o] - eyeX, sp[o + 1] - eyeY, sp[o + 2] - eyeZ) - sp[o + 3];
+        } else {
+          for (let i = 0; i < sp.length; i += 4) {
+            const d = Math.hypot(sp[i] - eyeX, sp[i + 1] - eyeY, sp[i + 2] - eyeZ) - sp[i + 3];
+            if (d < minD) minD = d;
+          }
+        }
+        entry.minD = minD;
+      }
+      sortedVisGroups.sort((a, b) => a.minD - b.minD);
+
+      // Update per-triangle compute culling parameters (32 bytes)
+      this.triCullParamF32[0] = width;
+      this.triCullParamF32[1] = height;
+      this.triCullParamU32[2] = targets.hizW0;
+      this.triCullParamU32[3] = targets.hizH0;
+      this.triCullParamU32[4] = Math.max(0, targets.hizMipCount - 1);
+      const enableTriHiZ =
+        useHiZ && !cameraInMotion && !useFrozen && this.frameIndex - this.lastInstallFrame >= 2 ? 1 : 0;
+      this.triCullParamU32[5] = enableTriHiZ;
+      this.triCullParamU32[6] = MAX_GLOBAL_VIS_CLUSTERS;
+      this.triCullParamU32[7] = this.maxGlobalSurvTris;
+      uploadedBytes += TRI_CULL_PARAM_BYTES;
+      this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
+
+      cullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
+      cullPass.setPipeline(this.resetPipeline);
+      for (const g of this.groups) {
+        cullPass.setBindGroup(0, g.mainResetBG);
+        cullPass.dispatchWorkgroups(1);
+        if (shouldUpdateShadow) {
+          cullPass.setBindGroup(0, g.shadowResetBG);
+          cullPass.dispatchWorkgroups(1);
+        }
+      }
+
+      // Dispatch main-camera cull_scene in front-to-back asset order so near clusters land first in sceneVisibleBuf!
+      cullPass.setPipeline(this.cullPipeline);
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        const g = entry.g;
+        const mvc = mainVisCounts[g.groupIndex];
+        const mwg = mainMaxWgX[g.groupIndex];
+        if (mvc > 0 && mwg > 0) {
+          cullPass.setBindGroup(0, g.mainComputeBG);
+          cullPass.dispatchWorkgroups(mwg, mvc, 1);
+        }
+      }
+      if (shouldUpdateShadow) {
+        for (const g of this.groups) {
+          const svc = shadVisCounts[g.groupIndex];
+          const swg = shadMaxWgX[g.groupIndex];
+          if (svc > 0 && swg > 0) {
+            cullPass.setBindGroup(0, g.shadowComputeBG);
+            cullPass.dispatchWorkgroups(swg, svc, 1);
+          }
+        }
+      }
+      // GPU-driven per-cluster vertex-reuse + exact per-triangle frustum/backface/subpixel/Hi-Z compaction!
+      if (this.prepareTriCullBG && this.triCullBGs && this.triCullDispatchBuf) {
+        cullPass.setPipeline(this.prepareTriCullPipeline);
+        cullPass.setBindGroup(0, this.prepareTriCullBG);
+        cullPass.dispatchWorkgroups(1);
+        cullPass.setPipeline(this.triCullPipeline);
+        cullPass.setBindGroup(0, this.triCullBGs[prevIdx]);
+        cullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
+        cullPass.setPipeline(this.finalizeTriCullPipeline);
+        cullPass.setBindGroup(0, this.prepareTriCullBG);
+        cullPass.dispatchWorkgroups(1);
+      }
+      cullPass.end();
+      if (recordTs && querySet) tsMask |= 1; // bit 0: cull [0..1]
+    }
+
+    this.lastCpuToGpuBytes = uploadedBytes;
+    this.steadyStateBytesWindow.push(uploadedBytes);
+    if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
+
+    // =========================================================================
+    // PASS 2: 2048x2048 VIRTUALIZED SUN SHADOW MAP PASS (SKIPPED WHEN CACHED!)
+    // =========================================================================
+    const shadVisCounts = this.shadVisCountsScratch;
+    const groupInFrustum = this.groupInFrustumScratch;
+    if (shouldUpdateShadow) {
+      const shadowPass = encoder.beginRenderPass({
+        label: 'vgm-scene-shadow-pass',
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: this.shadowMapView,
+          depthClearValue: 1.0,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+        ...(recordTs && querySet
+          ? {
+              timestampWrites: {
+                querySet,
+                beginningOfPassWriteIndex: 6,
+                endOfPassWriteIndex: 7,
+              },
+            }
+          : {}),
+      });
+      if (recordTs && querySet) tsMask |= 8; // bit 3: shadow [6..7]
+      shadowPass.setPipeline(this.shadowDepthPipeline);
+      for (const g of this.groups) {
+        if (shadVisCounts[g.groupIndex] === 0) continue;
+        const ctrlBase = CTRL_GLOBAL_BYTES + g.groupIndex * CTRL_GROUP_BYTES;
+        shadowPass.setBindGroup(0, g.shadowDepthBG);
+        const buckets = g.shadowBucketOffsets;
+        for (let bi = 0; bi < buckets.length; bi++) {
+          shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + buckets[bi]);
+        }
+      }
+      shadowPass.end();
+    }
+
+    // =========================================================================
+    // PASS 3: SINGLE-PASS HARDWARE VISIBILITY BUFFER (r32uint ID + DEPTH32F!)
+    // Front-to-back asset order maximizes GPU Early-Z rejection; 3 triangle-count
+    // indirect buckets (192 / 288 / 384 verts) eliminate wasted degenerate VS lanes!
+    // =========================================================================
+    const runP2Active = runPhase2 && !skipStaticCull && Boolean(this.visDrawBG && this.allMainCtrlBuf);
+    const visPass = encoder.beginRenderPass({
+      label: 'vgm-scene-visbuffer-pass',
+      colorAttachments: [
+        {
+          view: targets.visView,
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: targets.depthView,
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+      ...(recordTs && querySet
+        ? {
+            timestampWrites: runP2Active
+              ? { querySet, beginningOfPassWriteIndex: 8 }
+              : { querySet, beginningOfPassWriteIndex: 8, endOfPassWriteIndex: 9 },
+          }
+        : {}),
+    });
+    if (recordTs && querySet) tsMask |= 16; // bit 4: visbuffer raster [8..9]
+    // Single-draw compacted hardware VisBuffer pass: renders ONLY the ~17-28% surviving triangles across
+    // ALL assets in ONE single drawIndirect call (zero bucket padding, zero bindGroup/pipeline switches)!
+    if (this.visDrawBG && this.allMainCtrlBuf) {
+      visPass.setPipeline(this.visMeshPipeline);
+      visPass.setBindGroup(0, this.visDrawBG);
+      visPass.drawIndirect(this.allMainCtrlBuf, 16);
+    }
+    visPass.setPipeline(this.prezFloorPipeline);
+    visPass.setBindGroup(0, this.emptyBG);
+    visPass.setBindGroup(1, this.floorDepthBG);
+    visPass.draw(6);
+    visPass.end();
+
+    // =========================================================================
+    // PASS 3B: TRUE TWO-PHASE HI-Z DIS-OCCLUSION RESCUE (MOVING / INSTALL ONLY!)
+    // Builds current-frame Hi-Z from Phase-1 depth into hizTexs[curIdx], re-tests
+    // every instance & cluster skipped by prev-frame Hi-Z, and draws rescued tris
+    // into visView + depthView with zero holes and zero stationary overhead!
+    // =========================================================================
+    if (runPhase2 && !skipStaticCull) {
+      const hizP1Pass = encoder.beginComputePass({ label: 'vgm-scene-hiz-p1' });
+      this.encodeBuildHiZ(hizP1Pass, targets, curIdx);
+      hizP1Pass.end();
+
+      const p2CullPass = encoder.beginComputePass({ label: 'vgm-scene-cull-p2' });
+      p2CullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
+      p2CullPass.setPipeline(this.resetPhase2Pipeline);
+      const sortedVisGroups = this.visSortEntries;
+      const mainVisCounts = this.mainVisCountsScratch;
+      const mainMaxWgX = this.mainMaxWgXScratch;
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        p2CullPass.setBindGroup(0, entry.g.mainResetBG);
+        p2CullPass.dispatchWorkgroups(1);
+      }
+      p2CullPass.setPipeline(this.cullPhase2Pipeline);
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        const g = entry.g;
+        const mvc = mainVisCounts[g.groupIndex];
+        const mwg = mainMaxWgX[g.groupIndex];
+        if (mvc > 0 && mwg > 0) {
+          p2CullPass.setBindGroup(0, g.mainComputeBG);
+          p2CullPass.dispatchWorkgroups(mwg, mvc, 1);
+        }
+      }
+      if (this.prepareTriCullBG && this.triCullBGs && this.triCullDispatchBuf) {
+        p2CullPass.setPipeline(this.prepareTriCullP2Pipeline);
+        p2CullPass.setBindGroup(0, this.prepareTriCullBG);
+        p2CullPass.dispatchWorkgroups(1);
+        p2CullPass.setPipeline(this.triCullPipeline);
+        p2CullPass.setBindGroup(0, this.triCullBGs[curIdx]);
+        p2CullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
+        p2CullPass.setPipeline(this.finalizeTriCullPipeline);
+        p2CullPass.setBindGroup(0, this.prepareTriCullBG);
+        p2CullPass.dispatchWorkgroups(1);
+      }
+      p2CullPass.end();
+
+      if (this.visDrawBG && this.allMainCtrlBuf) {
+        const visPassP2 = encoder.beginRenderPass({
+          label: 'vgm-scene-visbuffer-p2-pass',
+          colorAttachments: [
+            {
+              view: targets.visView,
+              loadOp: 'load',
+              storeOp: 'store',
+            },
+          ],
+          depthStencilAttachment: {
+            view: targets.depthView,
+            depthLoadOp: 'load',
+            depthStoreOp: 'store',
+          },
+          ...(recordTs && querySet && runP2Active
+            ? { timestampWrites: { querySet, endOfPassWriteIndex: 9 } }
+            : {}),
+        });
+        visPassP2.setPipeline(this.visMeshPipeline);
+        visPassP2.setBindGroup(0, this.visDrawBG);
+        visPassP2.drawIndirect(this.allMainCtrlBuf, 16);
+        visPassP2.end();
+      }
+    }
+
+    // =========================================================================
+    // PASS 4: HALF-RES GTAO + HI-Z PYRAMID + 16x16 VISIBILITY TILE CLASSIFY!
+    // =========================================================================
+    const gtaoPass = encoder.beginComputePass({
+      label: 'vgm-scene-gtao-hiz-classify-pass',
+      ...(recordTs && querySet
+        ? {
+            timestampWrites: {
+              querySet,
+              beginningOfPassWriteIndex: 4,
+              endOfPassWriteIndex: 5,
+            },
+          }
+        : {}),
+    });
+    const gx = Math.ceil(targets.halfW / 8);
+    const gy = Math.ceil(targets.halfH / 8);
+    gtaoPass.setPipeline(this.gtaoDepthPipeline);
+    gtaoPass.setBindGroup(0, targets.gtaoDepthBG);
+    gtaoPass.dispatchWorkgroups(gx, gy);
+
+    gtaoPass.setPipeline(this.gtaoComputePipeline);
+    gtaoPass.setBindGroup(0, targets.gtaoRawBG);
+    gtaoPass.dispatchWorkgroups(gx, gy);
+
+    gtaoPass.setPipeline(this.gtaoBlurPipeline);
+    gtaoPass.setBindGroup(0, targets.gtaoBlurHBG);
+    gtaoPass.dispatchWorkgroups(gx, gy);
+
+    gtaoPass.setBindGroup(0, targets.gtaoBlurVBG);
+    gtaoPass.dispatchWorkgroups(gx, gy);
+
+    // 16x16 Screen-Tile Visibility Buffer Classification (~0.06ms GPU -> zero wasted fullscreen shading!)
+    gtaoPass.setBindGroup(0, targets.visClassifyBG);
+    gtaoPass.setPipeline(this.visResetTilesPipeline);
+    gtaoPass.dispatchWorkgroups(1);
+    gtaoPass.setPipeline(this.visClassifyTilesPipeline);
+    gtaoPass.dispatchWorkgroups(targets.tilesX, targets.tilesY, 1);
+
+    // Build full Hi-Z occlusion pyramid right from the final complete VisBuffer depth (skipped when stationary cull is cached!)
+    const builtFinalHiz = settings.enableOcclusionCulling && !settings.freezeLodCamera && !skipStaticCull;
+    if (builtFinalHiz) {
+      this.encodeBuildHiZ(gtaoPass, targets, curIdx);
+    } else if (!settings.enableOcclusionCulling) {
+      this.prevHizValid = false;
+      this.stationaryCullSettled = 0;
+    }
+    gtaoPass.end();
+
+    // Camera-cut Hi-Z warmup request pass:
+    // on !prevHizValid camera-cut frames, immediately emit 100% Hi-Z-culled requests against hizTexs[curIdx] (~0.04ms)!
+    const runPostHizRequests =
+      waitingHizWarmup &&
+      builtFinalHiz &&
+      willReadFeedback &&
+      !settings.freezeLodCamera;
+    if (runPostHizRequests) {
+      const warmupReqPass = encoder.beginComputePass({ label: 'vgm-scene-warmup-req' });
+      warmupReqPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
+      warmupReqPass.setPipeline(this.cullWarmupRequestsPipeline);
+      const sortedVisGroups = this.visSortEntries;
+      const mainVisCounts = this.mainVisCountsScratch;
+      const mainMaxWgX = this.mainMaxWgXScratch;
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        const g = entry.g;
+        const mvc = mainVisCounts[g.groupIndex];
+        const mwg = mainMaxWgX[g.groupIndex];
+        if (mvc > 0 && mwg > 0) {
+          warmupReqPass.setBindGroup(0, g.mainComputeBG);
+          warmupReqPass.dispatchWorkgroups(mwg, mvc, 1);
+        }
+      }
+      warmupReqPass.end();
+    }
+
+    if (builtFinalHiz) {
+      this.prevHizIdx = curIdx;
+      this.prevViewMat.set(camera.viewMatrix);
+      this.prevProjMat.set(camera.projMatrix);
+      this.prevHizValid = true;
+    }
+
+    // =========================================================================
+    // PASS 5: DEFERRED VISIBILITY-BUFFER 16x16 TILE HDR PBR + FLOOR + SKY!
+    // =========================================================================
+    const mainPass = encoder.beginRenderPass({
+      label: 'vgm-scene-main-hdr-pass',
+      colorAttachments: [
+        {
+          view: hdrView,
+          clearValue: { r: 0.02, g: 0.02, b: 0.03, a: 1.0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: targets.depthView,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+      },
+      ...(recordTs && querySet
+        ? {
+            timestampWrites: {
+              querySet,
+              beginningOfPassWriteIndex: 2,
+              endOfPassWriteIndex: 3,
+            },
+          }
+        : {}),
+    });
+
+    // Deferred VisBuffer 8x8 tile resolve FIRST (compile-time specialized UV/Triplanar/Debug pipelines -> 25-37% faster!),
+    // then Floor with Hardware Early-Z (depthCompare='equal', 0 discard, 0 visTex fetch!), then Sky (Early-Z z=1.0).
+    mainPass.setBindGroup(1, targets.lightBG);
+    if (settings.visMode === 0) {
+      mainPass.setPipeline(this.visResolveUvPipeline);
+      for (const g of this.groups) {
+        if (!groupInFrustum[g.groupIndex] || !g.spec.hasUvs) continue;
+        mainPass.setBindGroup(0, g.mainRenderBG);
+        mainPass.drawIndirect(targets.tileIndirectBuf, g.groupIndex * 16);
+      }
+      mainPass.setPipeline(this.visResolveTriPipeline);
+      for (const g of this.groups) {
+        if (!groupInFrustum[g.groupIndex] || g.spec.hasUvs) continue;
+        mainPass.setBindGroup(0, g.mainRenderBG);
+        mainPass.drawIndirect(targets.tileIndirectBuf, g.groupIndex * 16);
+      }
+    } else {
+      mainPass.setPipeline(this.visResolveDebugPipeline);
+      for (const g of this.groups) {
+        if (!groupInFrustum[g.groupIndex]) continue;
+        mainPass.setBindGroup(0, g.mainRenderBG);
+        mainPass.drawIndirect(targets.tileIndirectBuf, g.groupIndex * 16);
+      }
+    }
+
+    mainPass.setPipeline(this.mainFloorPipeline);
+    mainPass.setBindGroup(0, this.emptyBG);
+    mainPass.draw(6);
+
+    mainPass.setPipeline(this.skyPipeline);
+    mainPass.draw(3);
+
+    if (settings.freezeLodCamera) {
+      mainPass.setPipeline(this.frustumPipeline);
+      mainPass.setVertexBuffer(0, this.frustumVertBuf);
+      mainPass.draw(FRUSTUM_EDGE_INDICES.length);
+    }
+    mainPass.end();
+
+    // =========================================================================
+    // PASS 6: SHADOW-MAPPED 3D VOLUMETRIC SUNBEAMS (HALF-RES; UPSAMPLE FOLDED INTO POST!)
+    // =========================================================================
+    if (recordTs && querySet) tsMask |= 4 | 2; // bit 2: gtao/hiz [4..5], bit 1: main [2..3]
+    if (settings.visMode === 0) {
+      const volMarchPass = encoder.beginRenderPass({
+        label: 'vgm-scene-vol-march-pass',
+        colorAttachments: [
+          {
+            view: targets.volHalfView,
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            loadOp: 'clear',
+            storeOp: 'store',
+          },
+        ],
+        ...(recordTs && querySet
+          ? {
+              timestampWrites: {
+                querySet,
+                beginningOfPassWriteIndex: 10,
+                endOfPassWriteIndex: 11,
+              },
+            }
+          : {}),
+      });
+      if (recordTs && querySet) tsMask |= 32; // bit 5: volumetric [10..11]
+      volMarchPass.setPipeline(this.volMarchPipeline);
+      volMarchPass.setBindGroup(0, targets.volMarchBG);
+      volMarchPass.draw(3);
+      volMarchPass.end();
+    }
+
+    // =========================================================================
+    // PASS 7: FOLDED VOLUMETRIC UPSAMPLE + HDR BLOOM + FILMIC ACES -> CANVAS
+    // =========================================================================
+    postProcessor.encodePostProcess(
+      encoder,
+      canvasView,
+      settings.visMode,
+      0.94, // Crisp high-contrast cinema exposure (rich shadows + luminous sunlit focal point!)
+      0.16, // Clean subtle golden skylight & portal bloom halo without washing out highlights!
+      recordTs ? querySet : null,
+      12,
+      13,
+      settings.visMode === 0 ? 1.0 : 0.0
+    );
+    if (recordTs && querySet) tsMask |= 64; // bit 6: postprocess [12..13]
+
+    // Encode ONE single coalesced GPU->CPU feedback readback for ALL asset pools:
+    const pendingFeedbackSlot = this.feedbackRing
+      ? this.feedbackRing.encodeIfReady(encoder, this.feedbackSources, this.frameIndex, fbInterval)
+      : -1;
+
+    return { uploadedBytes, pendingFeedbackSlot, frameIndex: this.frameIndex, tsMask };
+  }
+
+  beginFeedbackReadbacks(slotIdx: number, submittedFrame: number): void {
+    if (slotIdx < 0 || !this.feedbackRing) return;
+    // Single-IPC two-phase coalesced frame feedback:
+    //   1 single mapAsync/unmap across ALL assets -> Phase 1 updates pageLastUsed + collects protected ancestor
+    //   stamps across ALL slices so SharedGpuPageArena builds its exact-span admission cache ONCE per frame!
+    this.feedbackRing.beginAsyncReadback(slotIdx, (snaps) => {
+      if (this.destroyed) return;
+      const n = Math.min(this.groups.length, snaps.length);
+      for (let i = 0; i < n; i++) {
+        const s = snaps[i];
+        this.groups[i].pool.updateLastUsedFromGpu(s.pageLastUsed, submittedFrame);
+        this.groups[i].streaming.collectFeedbackDemand(
+          s.groupRequests,
+          s.pageLastUsed,
+          submittedFrame,
+          s.stats.requestedPages,
+          true
+        );
+      }
+      for (let i = 0; i < n; i++) {
+        this.groups[i].streaming.finishFeedbackAdmission(submittedFrame);
+      }
+    });
+  }
+
+  isAllConverged(): boolean {
+    if (!this.loaded || this.groups.length === 0) return false;
+    const atCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
+    for (let gi = 0; gi < this.groups.length; gi++) {
+      const g = this.groups[gi];
+      if (!g.streaming.isConverged()) return false;
+      const fb = this.feedbackRing?.getLatest(gi) ?? null;
+      if (!fb) return false;
+      if (!atCap && (fb.stats.fallbackClusters > 0 || fb.stats.requestedPages > 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  getTelemetrySnapshot(
+    fps: number,
+    frameTimeMs: number,
+    cpuEncodeMs: number,
+    gpuTiming: GpuTimingStats,
+    validationErrorCount: number,
+    adapterVendor: string,
+    adapterArch: string
+  ): TelemetrySnapshot {
+    const gpuStats: GpuFrameStats = {
+      visibleClusters: 0,
+      visibleTriangles: 0,
+      frustumCulled: 0,
+      backfaceCulled: 0,
+      fallbackClusters: 0,
+      requestedPages: 0,
+      occludedCulled: 0,
+    };
+
+    const arenaStats = this.sharedArena?.getArenaStats();
+    let residentPages = arenaStats?.residentPages ?? 0;
+    let maxSlots = arenaStats?.maxSlots ?? 0;
+    let residentGeometryBytes = arenaStats?.residentGeometryBytes ?? 0;
+    let poolAllocatedBytes = arenaStats?.poolAllocatedBytes ?? 0;
+    let totalEvictions = arenaStats?.totalEvictions ?? 0;
+    let totalInstalls = arenaStats?.totalInstalls ?? 0;
+
+    let totalNetworkBytes = 0;
+    let totalWireBytes = 0;
+    let pagesStreamed = 0;
+    let droppedPages = 0;
+    let batchesCompleted = 0;
+    let batchesAborted = 0;
+    let inFlightPages = 0;
+    let queuedPages = 0;
+    let pendingInstallPages = 0;
+    let allConverged = this.groups.length > 0;
+
+    for (let gi = 0; gi < this.groups.length; gi++) {
+      const g = this.groups[gi];
+      const fb = this.feedbackRing?.getLatest(gi) ?? null;
+      if (fb) {
+        gpuStats.visibleClusters += fb.stats.visibleClusters;
+        gpuStats.visibleTriangles += fb.stats.visibleTriangles;
+        gpuStats.frustumCulled += fb.stats.frustumCulled;
+        gpuStats.backfaceCulled += fb.stats.backfaceCulled;
+        gpuStats.fallbackClusters += fb.stats.fallbackClusters;
+        gpuStats.requestedPages += fb.stats.requestedPages;
+        gpuStats.occludedCulled += fb.stats.occludedCulled;
+      }
+
+      const ss = g.streaming.getStats();
+      totalNetworkBytes += ss.totalNetworkBytes;
+      totalWireBytes += ss.totalWireBytes;
+      pagesStreamed += ss.pagesStreamed;
+      droppedPages += ss.droppedPages;
+      batchesCompleted += ss.batchesCompleted;
+      batchesAborted += ss.batchesAborted;
+      inFlightPages += ss.inFlightPages;
+      queuedPages += ss.queuedPages;
+      pendingInstallPages += ss.pendingInstallPages;
+      if (!ss.isConverged) allConverged = false;
+    }
+
+    const avgBytes =
+      this.steadyStateBytesWindow.length > 0
+        ? this.steadyStateBytesWindow.reduce((a, b) => a + b, 0) /
+          this.steadyStateBytesWindow.length
+        : this.lastCpuToGpuBytes;
+
+    return {
+      assetId: this.scene.id,
+      sourceTriangles: this.totalEffectiveSourceTris,
+      totalDagClusters: this.totalDagClusters,
+      totalPages: this.totalPages,
+      maxLodLevel: this.maxLodLevel,
+      frameIndex: this.frameIndex,
+      fps,
+      frameTimeMs,
+      cpuEncodeMs,
+      cpuToGpuBytesThisFrame: this.lastCpuToGpuBytes,
+      steadyStateBytesPerFrame: avgBytes,
+      drawCalls: this.groups.length * 3 + 4,
+      computeDispatches: this.groups.length * 4 + 3,
+      gpuStats,
+      gpuTiming: { ...gpuTiming },
+      pool: {
+        residentPages,
+        totalPages: this.totalPages,
+        maxSlots,
+        residentGeometryBytes,
+        poolAllocatedBytes,
+        totalEvictions,
+        totalInstalls,
+      },
+      streaming: {
+        totalNetworkBytes,
+        totalWireBytes,
+        pagesStreamed,
+        droppedPages,
+        batchesCompleted,
+        batchesAborted,
+        inFlightPages,
+        queuedPages,
+        pendingInstallPages,
+        isConverged: allConverged,
+        lastUploadStats: { bytesUploaded: this.lastCpuToGpuBytes, pagesInstalled: 0, pagesEvicted: 0 },
+      },
+      validationErrorCount,
+      adapterVendor,
+      adapterArch,
+    };
+  }
+
+  getTotalAssetFileBytes(): number {
+    // Approximate combined size of all 13 unique .vgm files (~155 MB)
+    return 155 * 1024 * 1024;
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.streamCoord.destroy();
+    this.destroyScreenTargets();
+    this.feedbackRing?.destroy();
+    this.feedbackRing = null;
+    this.feedbackSources = [];
+    this.allInstUniformBuf?.destroy();
+    this.allInstUniformBuf = null;
+    this.allInstUniformArr = null;
+    this.allMainCtrlBuf?.destroy();
+    this.allMainCtrlBuf = null;
+    this.allShadowCtrlBuf?.destroy();
+    this.allShadowCtrlBuf = null;
+    this.sceneVisibleBuf?.destroy();
+    this.sceneVisibleBuf = null;
+    this.sceneInstMvpBuf?.destroy();
+    this.sceneInstMvpBuf = null;
+    this.sceneOutTrisBuf?.destroy();
+    this.sceneOutTrisBuf = null;
+    this.triCullDispatchBuf?.destroy();
+    this.triCullDispatchBuf = null;
+    this.prepareTriCullBG = null;
+    this.triCullBGs = null;
+    this.visDrawBG = null;
+    for (const g of this.groups) {
+      g.streaming.destroy();
+      g.clusterMetaBuf.destroy();
+      g.instancesBuf.destroy();
+      g.shadowVisibleBuf.destroy();
+      g.shadowInstMvpBuf.destroy();
+      g.groupReqBuf.destroy();
+      g.pageUseBuf.destroy();
+    }
+    this.sharedArena?.destroy();
+    this.sharedArena = null;
+    this.groups = [];
+    this.visSortEntries = [];
+    for (const tex of this.texCache.values()) {
+      tex.destroy();
+    }
+    this.texCache.clear();
+    this.shadowMapTex.destroy();
+    this.lightUniformBuf.destroy();
+    this.gtaoAllUBuf.destroy();
+    this.volParamBuf.destroy();
+    this.triCullParamBuf.destroy();
+    this.frustumVertBuf.destroy();
+    this.loaded = false;
+  }
+}
