@@ -11,10 +11,20 @@ export class StreamingArchivePlugin extends Tiles3tzPlugin{
     return base+'tileset.json';
   }
   preprocessURL(url,tile){return tile===null&&/\.(3tz|3dtiles\.zip)$/i.test(String(url).split(/[?#]/)[0])?this.addURL(url):url;}
-  async bytes(url){
+  async bytes(url,signal){
     const base=this.baseFor(url);if(!base)return null;
     const path=decodeURIComponent(url.slice(base.length).split(/[?#]/)[0]);
-    return (await this.archives.get(base)).read(path);
+    return (await this.archives.get(base)).read(path,signal);
+  }
+  // Let upstream tile eviction/queued cancellation reach the actual HTTP
+  // Range body. Shared glTF resources retain the archive-wide signal because
+  // several live tiles may be awaiting the same resource.
+  fetchData(url,options){
+    if(!this.baseFor(url))return super.fetchData(url,options);
+    return this.bytes(url,options?.signal).then(data=>{
+      options?.signal?.throwIfAborted();
+      return data===null?new Response(null,{status:404}):new Response(data,{status:200});
+    });
   }
   async resource(url){
     if(!this.baseFor(url))return url;

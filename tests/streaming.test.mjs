@@ -108,3 +108,65 @@ test('shared textures count once across LODs and transfer cache ownership after 
  assert.equal(shared.bytes(tileB,scenes[1].scene),first);
  shared.dispose();
 });
+
+test('cancelling one archive range does not cancel other reads or poison the cache',async()=>{
+ const data=new Uint8Array(1024*1024).map((_,i)=>i);
+ let stalledSignal,stalledStart;
+ const entered=new Promise(resolve=>{stalledStart=resolve;});
+ let stall=true;
+ const normal=host(data,{rangeHeader:true});
+ const source=rangeSource('https://cdn.example/a.3tz',{fetch:async(url,init)=>{
+  if(stall&&init.headers?.Range==='bytes=10-19'){
+   stalledSignal=init.signal;
+   const stream=new ReadableStream({start(c){
+    init.signal.addEventListener('abort',()=>c.error(init.signal.reason),{once:true});
+   }});
+   stalledStart();return new Response(stream,{status:206,headers:{'Content-Length':'10'}});
+  }
+  return normal.fetch(url,init);
+ }});
+ const controller=new AbortController();
+ const abandoned=source.read(10,10,controller.signal);
+ const rejects=assert.rejects(abandoned,{name:'AbortError'});
+ await entered;
+ assert.equal(source.stats().pending,1);
+ assert.deepEqual(await source.read(25,5),data.slice(25,30));
+ controller.abort();await rejects;
+ assert.equal(stalledSignal.aborted,true);assert.equal(source.stats().pending,0);
+ stall=false;assert.deepEqual(await source.read(10,10),data.slice(10,20));
+ await assert.rejects(source.read(10,10,controller.signal),{name:'AbortError'});
+});
+
+test('archive plugin forwards the upstream tile cancellation signal to entry reads',async()=>{
+ const plugin=new StreamingArchivePlugin(),base='https://cdn.example/a.3tz/';
+ const controller=new AbortController();
+ let received;
+ plugin.archives.set(base,Promise.resolve({read:async(path,signal)=>{assert.equal(path,'tile.glb');received=signal;signal.throwIfAborted();return new Uint8Array([1]);}}));
+ const response=await plugin.fetchData(base+'tile.glb',{signal:controller.signal});
+ assert.equal(response.status,200);assert.equal(received,controller.signal);
+ controller.abort();
+ await assert.rejects(plugin.fetchData(base+'tile.glb',{signal:controller.signal}),{name:'AbortError'});
+ plugin.dispose();
+});
+
+test('entry-level cancellation propagates to the actual HTTP range signal',async()=>{
+ const data=make3tz([{path:'tileset.json',data:'{}'},{path:'tile.glb',data:new Uint8Array(1024*1024) }]);
+ const normal=host(data,{rangeHeader:true});
+ const archiveController=new AbortController(),tileController=new AbortController();
+ let entered,readStarted=new Promise(resolve=>{entered=resolve;});
+ let block=false,requestSignal;
+ const source=rangeSource('https://cdn.example/tile.3tz',{signal:archiveController.signal,cacheBytes:0,fetch:async(url,init)=>{
+  if(block&&init.headers?.Range){
+   requestSignal=init.signal;
+   const body=new ReadableStream({start(c){init.signal.addEventListener('abort',()=>c.error(init.signal.reason),{once:true});}});
+   entered();return new Response(body,{status:206});
+  }
+  return normal.fetch(url,init);
+ }});
+ const archive=await Archive3tz.open(source);block=true;
+ const rejected=assert.rejects(archive.read('tile.glb',tileController.signal),{name:'AbortError'});
+ await readStarted;tileController.abort();await rejected;
+ assert.equal(requestSignal.aborted,true);assert.equal(archiveController.signal.aborted,false);
+ assert.equal(source.stats().pending,0);
+ block=false;assert.equal((await archive.read('tile.glb')).length,1024*1024);
+});

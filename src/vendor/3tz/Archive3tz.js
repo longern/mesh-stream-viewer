@@ -130,20 +130,22 @@ export class Archive3tz {
 	/**
 	 * The bytes of `path`, or null when the archive does not hold it.
 	 * @param {string} path
+	 * @param {AbortSignal} [signal] Optional cancellation for this entry only.
 	 * @returns {Promise<Uint8Array | null>}
 	 */
-	async read( path ) {
+	async read( path, signal ) {
 
+		signal?.throwIfAborted();
 		const p = normalizePath( path );
 		if ( this._entries ) {
 
 			const location = this._entries.get( p );
-			return location ? readEntryAt( this.source, p, location.offset, location, 0, this._maxEntryBytes ) : null;
+			return location ? readEntryAt( this.source, p, location.offset, location, 0, this._maxEntryBytes, signal ) : null;
 
 		}
 
 		const offset = lookup( this._index, p );
-		return offset === null ? null : readEntryAt( this.source, p, offset, null, Math.min( this._guessBytes, this._maxEntryBytes ), this._maxEntryBytes );
+		return offset === null ? null : readEntryAt( this.source, p, offset, null, Math.min( this._guessBytes, this._maxEntryBytes ), this._maxEntryBytes, signal );
 
 	}
 

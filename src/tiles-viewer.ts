@@ -11,6 +11,7 @@ import {StreamingArchivePlugin} from './archive-plugin.mjs';
 import {disposeArchiveDecoders} from './archive-decode.mjs';
 import {SharedTextures} from './shared-textures.mjs';
 import {fitPose,clipPlanes} from './model-source.mjs';
+import {AdaptiveQuality} from './adaptive-quality.mjs';
 
 export async function showTiles(canvas:HTMLCanvasElement,url:string){
   const root=document.documentElement;
@@ -34,15 +35,25 @@ export async function showTiles(canvas:HTMLCanvasElement,url:string){
   archive.attachLoader(tiles.manager.getHandler('path.gltf'));
   tiles.registerPlugin(new ReorientationPlugin());
   tiles.registerPlugin(fade);
-  // One pixel quality target, matching the previous viewer's display target.
-  // This is tile LOD, not the former per-cluster virtual-geometry algorithm.
-  tiles.errorTarget=1;
+  // Let the native SSE traversal, priority queues, ancestor fallback and LRU
+  // choose the tiles. Only the quality and concurrency budgets are adaptive.
+  const connection=(navigator as any).connection;
+  const isArchive=/\.(3tz|3dtiles\.zip)$/i.test(new URL(url).pathname);
+  // An archive supplies real transfer measurements almost immediately. Browser
+  // downlink estimates may not reflect that particular file host.
+  const quality=new AdaptiveQuality({downlink:isArchive?0:connection?.downlink,saveData:connection?.saveData});
+  tiles.errorTarget=quality.target;
+  tiles.downloadQueue.maxJobsPerOrigin=quality.jobs;
   tiles.setCamera(camera);scene.add(tiles.group);
   let bounds:any,interacted=false,stopped=false,frame=0,frameCount=0,last=0,stable=0,loadedModels=0,lastSample=0;
   let frameTimes:number[]=[],started=performance.now(),firstModelMs:number|null=null;
+  let firstPaint:any=null,firstSettledMs:number|null=null,rootLoading=true;
+  const qualityMilestones:any[]=[];
+  const wake=()=>{if(!stopped&&!frame){if(root.dataset.renderIdle==='true')root.dataset.renderIdle='false';frame=requestAnimationFrame(t=>loop(t));}};
   const resetSamples=()=>{stable=0;frameTimes=[];root.dataset.sampleReady='false';};
-  controls.addEventListener('start',()=>{interacted=true;resetSamples();});
-  controls.addEventListener('change',resetSamples);
+  const onInteraction=()=>{interacted=true;quality.interact();resetSamples();wake();};
+  controls.addEventListener('start',onInteraction);
+  controls.addEventListener('change',()=>{resetSamples();wake();});
   const fit=()=>{
     if(!bounds)return;
     const p=fitPose(bounds,camera.aspect,camera.fov);
@@ -52,29 +63,32 @@ export async function showTiles(canvas:HTMLCanvasElement,url:string){
     const radius=new THREE.Vector3(...bounds.max).sub(new THREE.Vector3(...bounds.min)).length()/2;
     controls.minDistance=radius*.01;controls.maxDistance=radius*40;
   };
-  const resize=()=>{const w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight);renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();tiles.setResolutionFromRenderer(camera,renderer);if(!interacted)fit();resetSamples();};
+  const resize=()=>{const w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight);renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();tiles.setResolutionFromRenderer(camera,renderer);if(!interacted)fit();quality.interact();resetSamples();wake();};
   const observer=new ResizeObserver(resize);observer.observe(canvas);resize();
   const onRoot=()=>{
+    rootLoading=false;
     tiles.group.updateMatrixWorld(true);
     const box=new THREE.Box3();
     if(!tiles.getBoundingBox(box))throw new Error('The tileset has no usable bounds');
     box.applyMatrix4(tiles.group.matrixWorld);
-    bounds={min:box.min.toArray(),max:box.max.toArray()};fit();
+    bounds={min:box.min.toArray(),max:box.max.toArray()};fit();wake();
   };
   tiles.addEventListener('load-root-tileset',onRoot);
-  tiles.addEventListener('load-model',()=>{loadedModels++;firstModelMs??=performance.now()-started;resetSamples();});
-  tiles.addEventListener('load-error',({error,tile}:any)=>{console.error('Tileset loading failed.',error);if(!tile||!loadedModels)root.dataset.viewerState='error';root.dataset.lastLoadError=error.message;});
+  tiles.addEventListener('load-model',()=>{loadedModels++;firstModelMs??=performance.now()-started;resetSamples();wake();});
+  tiles.addEventListener('load-error',({error,tile}:any)=>{console.error('Tileset loading failed.',error);if(!tile)rootLoading=false;if(!tile||!loadedModels)root.dataset.viewerState='error';root.dataset.lastLoadError=error.message;wake();});
+  // Wake on upstream events, including asynchronous tiles and fade animation.
+  for(const event of ['needs-update','needs-render','tiles-load-start','tiles-load-end','tile-visibility-change'] as const)tiles.addEventListener(event,wake);
   canvas.addEventListener('keydown',e=>{
-    if(!['+','=','-'].includes(e.key))return;e.preventDefault();interacted=true;
+    if(!['+','=','-'].includes(e.key))return;e.preventDefault();onInteraction();
     camera.position.sub(controls.target).multiplyScalar(e.key==='-'?1.18:.85).add(controls.target);controls.update();resetSamples();
   });
   const cleanup=()=>{if(stopped)return;stopped=true;cancelAnimationFrame(frame);observer.disconnect();controls.dispose();shared.dispose();tiles.dispose();archive.dispose();draco.dispose();ktx.dispose();env.dispose();renderer.dispose();disposeArchiveDecoders();};
   window.addEventListener('pagehide',cleanup,{once:true});
   const loop=(time:number)=>{
-    if(stopped)return;
+    frame=0;if(stopped)return;
     try{
       const dt=last?time-last:0;last=time;frameCount++;
-      controls.update();
+      const moving=controls.update();
       if(bounds){
         const offset=camera.position.clone().sub(controls.target),distance=offset.length();
         const clip=clipPlanes(bounds,{distance,target:controls.target.toArray(),azimuth:Math.atan2(offset.x,offset.z),elevation:Math.asin(offset.y/Math.max(distance,1e-10))});
@@ -83,31 +97,51 @@ export async function showTiles(canvas:HTMLCanvasElement,url:string){
       camera.updateMatrixWorld();tiles.update();renderer.render(scene,camera);
       const stats=(tiles as any).stats,transport=archive.stats();
       const visible=tiles.visibleTiles.size;
-      const settled=visible>0&&!stats.queued&&!stats.downloading&&!stats.parsing&&!stats.failed&&!stats.refused&&!transport.pending;
+      if(visible>0&&!firstPaint&&(renderer.info.render.triangles||renderer.info.render.points)){
+        firstPaint={elapsedMs:performance.now()-started,triangles:renderer.info.render.triangles,points:renderer.info.render.points,visibleTiles:visible,transport:{...transport}};
+        root.dataset.firstPaintDiagnostics=JSON.stringify(firstPaint);
+      }
+      const busy=Boolean(stats.queued||stats.downloading||stats.parsing||transport.pending||tiles.downloadQueue.running||tiles.parseQueue.running||tiles.processNodeQueue.running);
+      const fading=fade.fadingTiles>0;
+      const changed=quality.update({now:time,transport,visible:visible>0,busy,rootReady:Boolean(bounds),moving,fading,refused:stats.refused,frameMs:dt});
+      if(tiles.downloadQueue.maxJobsPerOrigin!==quality.jobs)tiles.downloadQueue.maxJobsPerOrigin=quality.jobs;
+      if(changed){
+        tiles.errorTarget=quality.target;
+        if(qualityMilestones.length>=32)qualityMilestones.shift();
+        qualityMilestones.push({elapsedMs:performance.now()-started,target:quality.target,bytes:transport.bytes,visibleTriangles:renderer.info.render.triangles});
+        root.dataset.qualityMilestones=JSON.stringify(qualityMilestones);
+        resetSamples();
+      }
+      const settled=visible>0&&!busy&&!fading&&!moving&&!changed&&!quality.canRefine&&!stats.failed&&!stats.refused;
+      if(settled&&firstSettledMs===null)firstSettledMs=performance.now()-started;
       if(settled){stable++;if(stable>30&&dt>0){frameTimes.push(dt);if(frameTimes.length>120)frameTimes.shift();}}
       else resetSamples();
       const sampleJustReady=frameTimes.length>=120&&root.dataset.sampleReady!=='true';
       if(frameTimes.length>=120)root.dataset.sampleReady='true';
-      if(visible>0&&root.dataset.viewerState!=='error')root.dataset.viewerState='ready';
+      if(visible>0)root.dataset.viewerState='ready';
       root.dataset.converged=String(settled);
-      if(sampleJustReady||time-lastSample>400){
+      if(sampleJustReady||changed||time-lastSample>400){
         const sorted=[...frameTimes].sort((a,b)=>a-b);
         const avg=frameTimes.length?frameTimes.reduce((a,b)=>a+b,0)/frameTimes.length:0;
         const lods=[...tiles.visibleTiles].map((t:any)=>t.internal?.depth??0);
         const pose=camera.position.clone().sub(controls.target);
         root.dataset.streamDiagnostics=JSON.stringify({
-          mode:'3d-tiles',backend:'WebGL2',archive:/\.(3tz|3dtiles\.zip)$/i.test(new URL(url).pathname),
+          mode:'3d-tiles',backend:'WebGL2',archive:isArchive,
           viewport:[canvas.clientWidth,canvas.clientHeight],dpr:renderer.getPixelRatio(),frame:frameCount,
           fps:avg?1000/avg:null,p95FrameMs:sorted.length?sorted[Math.floor((sorted.length-1)*.95)]:null,sampleFrames:frameTimes.length,
           visibleTiles:visible,visibleTriangles:renderer.info.render.triangles,visiblePoints:renderer.info.render.points,drawCalls:renderer.info.render.calls,
-          loadedModels,lodMin:lods.length?Math.min(...lods):null,lodMax:lods.length?Math.max(...lods):null,
-          loadProgress:tiles.loadProgress,stats:{...stats},transport,firstModelMs,errorTarget:tiles.errorTarget,converged:settled,
+          loadedModels,lodMin:lods.length?Math.min(...lods):null,lodMax:lods.length?Math.max(...lods):null,firstPaint,
+          loadProgress:tiles.loadProgress,stats:{...stats},transport,firstModelMs,firstSettledMs,errorTarget:tiles.errorTarget,converged:settled,
+          quality:{target:quality.target,floor:quality.floor,bandwidthBytesPerSecond:quality.rate,downloadConcurrency:quality.jobs},
           camera:{distance:pose.length(),position:camera.position.toArray(),target:controls.target.toArray()},bounds,
           clip:{near:camera.near,far:camera.far},cacheBytes:(tiles.lruCache as any).cachedBytes,
         });lastSample=time;
       }
-      frame=requestAnimationFrame(loop);
+      // Run while there is traversal, damping, fading or a bounded QA sample.
+      // A settled static model sleeps until input, resize or an upstream event.
+      if(rootLoading||busy||fading||moving||changed||Boolean(bounds&&quality.canRefine)||settled&&frameTimes.length<120)wake();
+      if(!frame){last=0;quality.idle();root.dataset.renderIdle='true';}
     }catch(error){root.dataset.viewerState='error';console.error('Tile rendering failed.',error);cleanup();}
   };
-  frame=requestAnimationFrame(loop);
+  wake();
 }

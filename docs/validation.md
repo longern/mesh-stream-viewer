@@ -30,3 +30,14 @@ The full close-up loaded all three LODs without failures/refusals. Shared-image 
 - The Vite production build completes with lazy archive workers and self-hosted geometry/texture decoders. Runtime decoders are build assets; there are no bundled demo models.
 
 The current Sites static host returns HTTP 200 rather than 206 for Range requests and limits individual static files to 32 MiB. It cannot host this 66 MB archive as a streaming source. The live rock QA uses a separate local Range server. Deploying the viewer does not remove the model host's Range/CORS requirements.
+
+## Adaptive viewer follow-up (2026-12-09)
+
+The same optimized 52,684,797-byte Christmas Tree 3TZ (5 million finest triangles; CC BY scan by Laser Design) was tested without changing the archive between runs. Native screen-space traversal replaced the experimental fixed-depth startup gates. Browser viewport 533 × 850 CSS pixels at DPR 2. Approximate local observations, excluding real WAN latency:
+
+| Condition | First visible geometry | Intermediate quality | First settled overview | Overview archive bytes |
+| --- | --- | --- | --- | --- |
+| 1,000,000 bytes/s shared Range throttle | 65,426 triangles / 1.05 s | 261,658 triangles visible by 3.81 s | 17.11 s / 1,048,555 triangles | 14,722,152 |
+| Unthrottled local HTTP | 65,426 triangles / 0.14 s | Native traversal, no intermediate gate | 0.55 s / 1,048,555 triangles | 14,722,152 |
+
+The slow path tightened SSE from 16 to 8, 4, 2 and 1 as work settled; the fast path selected 1 before the first visible tile. These are combined results for a pre-optimized model and adaptive viewer, not a measurement of geometry compression performed by the viewer. Zoom after the view slept woke the renderer, selected all 4,999,999 finest triangles, and transferred 52,943,802 cumulative bytes. A local 120-frame sample at that pose measured approximately 60 FPS. No failed or refused tiles. The settled frame diagnostic stayed unchanged while idle. A contentless-root archive (8,184 triangles), an independently structured rock 3TZ and the corresponding unpacked tileset (322,776 visible triangles) also rendered with no failures or refusals. All models remain external to the repository.

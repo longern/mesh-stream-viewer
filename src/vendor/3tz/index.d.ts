@@ -21,7 +21,7 @@ export interface ByteSource {
 	/** the last `length` bytes, and the size of the file */
 	tail( length: number ): Promise<{ bytes: Uint8Array; size: number }>;
 	/** `length` bytes from `offset` (fewer at the end of the file) */
-	read( offset: number, length: number ): Promise<Uint8Array>;
+	read( offset: number, length: number, signal?: AbortSignal ): Promise<Uint8Array>;
 	stats(): SourceStats;
 }
 
@@ -83,7 +83,7 @@ export class Archive3tz {
 	names(): string[] | null;
 	has( path: string ): boolean;
 	/** the bytes of `path`, or null when the archive does not hold it */
-	read( path: string ): Promise<Uint8Array | null>;
+	read( path: string, signal?: AbortSignal ): Promise<Uint8Array | null>;
 }
 
 export interface Tiles3tzPluginOptions {

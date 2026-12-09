@@ -248,7 +248,7 @@ export async function parseDirectory( directory, { yieldEvery = 0 } = {} ) {
  *   once decompressed: a larger one is refused (a damaged or hostile archive,
  *   a "zip bomb")
  */
-export async function readEntryAt( source, path, offset, known, guessBytes, maxEntryBytes = Infinity ) {
+export async function readEntryAt( source, path, offset, known, guessBytes, maxEntryBytes = Infinity, signal ) {
 
 	const wanted = normalizePath( path );
 	const tooLarge = what => new Error( `${ path }: ${ what } is over the limit of ${ maxEntryBytes } bytes (maxEntryBytes).` );
@@ -256,10 +256,10 @@ export async function readEntryAt( source, path, offset, known, guessBytes, maxE
 	const nameLength = known ? known.nameLength : new TextEncoder().encode( wanted ).length;
 	const first = 30 + nameLength + EXTRA_MARGIN + ( known ? known.compressedSize : guessBytes );
 
-	let buffer = await source.read( offset, first );
+	let buffer = await source.read( offset, first, signal );
 	const ensure = async n => {
 
-		if ( buffer.length < n ) buffer = concat( buffer, await source.read( offset + buffer.length, n - buffer.length ) );
+		if ( buffer.length < n ) buffer = concat( buffer, await source.read( offset + buffer.length, n - buffer.length, signal ) );
 
 	};
 
@@ -318,7 +318,10 @@ export async function readEntryAt( source, path, offset, known, guessBytes, maxE
 	}
 	if (decodedSize > maxEntryBytes) throw tooLarge('its decompressed size');
 	const data = buffer.subarray(dataStart, dataStart + compressedSize);
-	return decodeEntry(data, method, decodedSize, viewOf(buffer).getUint32(14, true), maxEntryBytes);
+	signal?.throwIfAborted();
+	const decoded = await decodeEntry(data, method, decodedSize, viewOf(buffer).getUint32(14, true), maxEntryBytes);
+	signal?.throwIfAborted();
+	return decoded;
 
 }
 
