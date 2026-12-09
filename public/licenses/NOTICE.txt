@@ -1,0 +1,11 @@
+# Third-party notices
+
+- NASA-AMMOS/3DTilesRendererJS 0.5.4 — https://github.com/NASA-AMMOS/3DTilesRendererJS — Apache-2.0. Distributed engine sources are consumed from npm without modification.
+- Three.js 0.187.0 — https://github.com/mrdoob/three.js — MIT, Copyright 2010–2026 three.js authors. Includes Meshopt decoder code distributed with Three.js, Copyright 2016–2026 Arseny Kapoulkine, MIT.
+- 3d-tiles-renderer-3tz 0.3.0, commit4cc4536ff68892fe2d717feee8671054a51778b0 — https://github.com/zalmoxes-laran/3d-tiles-renderer-3tz — MIT, Copyright2026 Emanuel Demetrescu. zip.js is modified to use bounded off-thread decoding, CRC32 checks and Zstandard support. HTTP transport and glTF resource integration are provided by this project. Upstream license and conformance tests are retained.
+- fzstd 0.1.1 — https://github.com/101arrowz/fzstd — MIT, Copyright2020 Arjun Barrett.
+- Google Draco decoder, distributed with Three.js — https://github.com/google/draco — Apache-2.0.
+- Basis Universal transcoder, distributed with Three.js — https://github.com/BinomialLLC/basis_universal — Apache-2.0; see embedded source notices.
+- Vite8.4.2 and its generated module preload helper — https://github.com/vitejs/vite — MIT. Build-time dependencies retain their own npm licenses.
+
+Full license copies are available in public/licenses/ and are distributed in the static build. No demo model or texture is included in the source repository. Temporary validation assets retain their own original licenses and provenance.

@@ -1,0 +1,32 @@
+# 3TZ validation — 2026-12-09
+
+Browser QA used the previously displayed Poly Haven [Coast Land Rocks 02](https://polyhaven.com/a/coast_land_rocks_02), a CC0 photogrammetry scan. Its downloaded glTF contains **1,291,146 triangles** and 662,707 vertices; the original diffuse, OpenGL normal and ARM JPEGs are all 4096 × 4096. Provider hashes were checked. No model is bundled with the viewer.
+
+The external test conversion created a real indexed 3TZ of 66,094,045 bytes with three whole-object REPLACE LODs: 80,696, 322,776 and 1,291,146 triangles. The finest level preserves the original geometry attributes and connectivity, and all three original JPEG files are unchanged. Geometry uses lossless Meshopt compression. The archive and unpacked folder contain identical tile payloads. This simple fixture tests tile streaming; it does not reproduce per-cluster virtual geometry or benchmark a spatially partitioned city-scale tileset.
+
+## Measured behavior
+
+On the test Mac / Apple Metal adapter, in the in-app browser, at 1280 × 720 CSS pixels and DPR 2:
+
+| Pipeline / input | Visible triangles | Mean FPS | p95 frame interval |
+| --- | ---: | ---: | ---: |
+| New WebGL2, medium overview, 3TZ | 322,776 | 60.0 | 17.6 ms |
+| New WebGL2, fine close-up, 3TZ | 1,291,146 | 49.0 | 33.4 ms |
+| New WebGL2, same close-up, unpacked tileset | 1,291,146 | 47.7 | 33.4 ms |
+| Previous WebGPU virtual mesh, same close-up | 799,821 selected | 50.3 | 33.4 ms |
+
+Samples use 120 requestAnimationFrame intervals after 30 settled warm-up frames, with no network work left. Close-up: FOV 48°, azimuth 0.5, elevation 0.68, camera distance 7.550272242941696 from the model center; nominal error target 1 pixel. A later repeated 3TZ run measured 46.7 FPS, illustrating normal run-to-run variation. These are frame delivery measurements on one machine, not portable GPU benchmarks.
+
+The archive/folder comparison found no clear steady-state packaging cost. The old/new comparison also changes the renderer, lighting, post-processing and LOD selection, so it cannot isolate a GPU API or attribute a particular FPS change to the archive. The new renderer's texture response is visibly lighter under its neutral studio environment. The old renderer selects microclusters; this fixture switches between whole-object tile LODs.
+
+The full close-up loaded all three LODs without failures/refusals. Shared-image residency accounting reduced the estimate to 316,459,336 bytes, allowing the fine level within the upstream default cache budget. HEAD plus explicit HTTP 206 requests were observed; range transfers totaled 66,355,289 bytes, including overlapping index reads. A close-up requesting all LODs can therefore transfer the entire fixture. Initial overview transferred 45,153,123 bytes, dominated by the original 4K textures; Range support alone does not make coarse texture loading cheap.
+
+## Compatibility and interaction checks
+
+- Same rock rendered from `.3tz` and unpacked `tileset.json`, with rotation, zoom and proper depth clipping. No holes or persistent flashing were observed.
+- Phone-size 390 × 844 and tablet-size 768 × 1024 viewports framed the model without page overflow. These are browser viewport checks, not tests on physical mobile GPUs.
+- The actual remote [lion_takanawa.3tz](https://raw.githubusercontent.com/jo-chemla/3dtiles-samples/main/lion_takanawa/lion_takanawa.3tz) rendered as an implicit-tiling point cloud: 167 visible tiles, 272,768 points, zero failed tiles, 7,894,141 transferred bytes. This tests cross-origin HTTP Range with Content-Range hidden by CORS; it is not a colored triangle mesh benchmark.
+- Automated conformance/integration tests cover ZIP Store, Deflate, ZIP64, CRC verification, Zstandard method 93, relative archive resources, hidden Content-Range, a HEAD-free length probe, bounded reads, body lifecycle, signed URL preservation, source sharing and refusal of HTTP 200 whole-file fallback.
+- The Vite production build completes with lazy archive workers and self-hosted geometry/texture decoders. Runtime decoders are build assets; there are no bundled demo models.
+
+The current Sites static host returns HTTP 200 rather than 206 for Range requests and limits individual static files to 32 MiB. It cannot host this 66 MB archive as a streaming source. The live rock QA uses a separate local Range server. Deploying the viewer does not remove the model host's Range/CORS requirements.

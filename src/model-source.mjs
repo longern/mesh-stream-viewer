@@ -2,7 +2,7 @@ export function modelUrl(search, pageUrl) {
   const params = new URLSearchParams(search);
   if (!params.has('url')) return null;
   const url = httpUrl(params.get('url'), pageUrl);
-  if (/\.(glb|gltf)$/i.test(url.pathname)) throw new Error('Provide a preprocessed virtual mesh manifest URL');
+  if (/\.(glb|gltf)$/i.test(url.pathname)) throw new Error('Provide a 3TZ archive or 3D Tiles tileset JSON URL');
   return url;
 }
 
@@ -13,22 +13,6 @@ export function httpUrl(value, base) {
     throw new Error('Model URLs must use HTTP(S) without embedded credentials');
   }
   return url;
-}
-
-export function virtualModel(data, manifestUrl) {
-  if (data?.format !== 'webgpu-virtual-mesh' || data.version !== 1 ||
-      typeof data.assetId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(data.assetId)) throw new Error('Unsupported virtual mesh manifest');
-  const {min, max} = data.bounds ?? {};
-  if (![min, max].every(v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)) ||
-      !min.every((v, i) => v <= max[i]) || !max.some((v, i) => v > min[i])) {
-    throw new Error('Invalid model bounds');
-  }
-  const base = httpUrl(data.baseUrl ?? './', manifestUrl);
-  if (base.search || base.hash) throw new Error('Asset base URL must be a directory URL');
-  base.pathname = base.pathname.replace(/\/+$/, '') + '/';
-  const textures = data.textures && Object.fromEntries(['diffuse', 'normal', 'arm'].map(key =>
-    [key, httpUrl(data.textures[key], manifestUrl).href]));
-  return {assetId: data.assetId, baseUrl: base.href, bounds: {min, max}, textures};
 }
 
 // Fit every bounding-box corner, including narrow phone screens.

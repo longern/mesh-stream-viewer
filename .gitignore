@@ -4,7 +4,3 @@ dist/
 .openai/*.local.*
 data/
 .venv/
-tools/vendor/webgpu-virtual-mesh/assets/
-tools/vendor/webgpu-virtual-mesh/dist-static/
-tools/vendor/webgpu-virtual-mesh/tools/vgm-builder/vgm-builder
-tools/vendor/webgpu-virtual-mesh/tools/pack-single-adapter.mjs
