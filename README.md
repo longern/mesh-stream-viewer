@@ -10,7 +10,7 @@ npm run dev -- --port 5173
 npm run build
 ```
 
-Open `/?url=<URL-encoded HTTPS archive URL>` to load a `.3tz` (or `.3dtiles.zip`), or a normal `tileset.json` served as files. Build output is `dist/`, suitable for static hosting. Drag to rotate, wheel or pinch to zoom, right-drag/two-finger drag to pan. The focused canvas accepts +/-. Framing and depth range adapt to model bounds and screen size. Runtime quality adapts using the upstream screen-space error target: unknown or slower links start at 16 framebuffer pixels and refine toward 1 as useful tile loads settle; measured fast links can request 1 immediately. Sustained render or cache pressure permits a coarser target. Tile LOD, ancestor fallback, camera-dependent priorities and the 250 ms fade are provided by the upstream renderer. No fixed tile depths or authored preview stages are required. Physical material textures are kept, with neutral procedural studio lighting.
+Open `/?url=<URL-encoded HTTPS archive URL>` to load a `.3tz` (or `.3dtiles.zip`), or a normal `tileset.json` served as files. Build output is `dist/`, suitable for static hosting. Drag to rotate, wheel or pinch to zoom, right-drag/two-finger drag to pan. The focused canvas accepts +/-. Framing and depth range adapt to model bounds and screen size. Runtime quality adapts using the upstream screen-space error target: unknown or slower links start at 16 framebuffer pixels and refine toward 1 as useful tile loads settle; measured fast links can request 1 immediately. Sustained render or cache pressure permits a coarser target. Tile LOD, ancestor fallback, camera-dependent priorities and the 250 ms fade are provided by the upstream renderer. No fixed tile depths or authored preview stages are required. Physical material textures are kept, with a neutral room environment, directional key and fill lights, and filtered self-shadows fitted to the model bounds. Shadow maps are cached and updated on tile changes rather than on every frame; blended and transmissive surfaces are excluded from opaque shadow casting.
 
 ## Supported data and streaming
 
@@ -31,7 +31,7 @@ A 3TZ is a community archive specification around 3D Tiles, not itself an OGC-ra
 node --test tests/*.test.mjs tests/archive/*.test.js
 ```
 
-Invisible DOM data attributes report loading, Range bytes, frame-time samples and visible tile/triangle counts for QA. Frame-rate samples require 120 settled frames after a warm-up; rendering then sleeps until needed again. Quality changes, time to first visible model and time to first settled view are included in diagnostics; no telemetry appears on the page. Errors are console-only.
+Invisible DOM data attributes report loading, Range bytes, frame-time samples and visible tile/triangle counts for QA. Frame-rate samples require 120 settled frames after a warm-up; rendering then sleeps until needed again. On frames with `shadowUpdated: true`, renderer triangle and draw-call counts include the shadow pass. Quality changes, time to first visible model and time to first settled view are included in diagnostics; no telemetry appears on the page. Errors are console-only.
 
 See [the validation report](docs/validation.md) for the tested model, protocol checks and measured performance. Model data stays outside this repository.
 
